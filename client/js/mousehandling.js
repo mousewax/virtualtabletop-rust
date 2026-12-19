@@ -6,6 +6,27 @@ let mouseTarget = null;
 let doubleClickTimeout = null;
 let scrollbarDrag = false;
 const mouseStatus = {};
+let pendingPointerPayload = null;
+let pointerRafId = 0;
+
+function flushPointerUpdate() {
+  pointerRafId = 0;
+  if(!pendingPointerPayload)
+    return;
+  const { clientX, clientY, x, y, pressed, target, ctx } = pendingPointerPayload;
+  pendingPointerPayload = null;
+
+  clientPointer.style.transform = `translate(${clientX}px, ${clientY}px)`;
+  const hoveredWidgetsWithHiddenCursor = document.elementsFromPoint(clientX, clientY)
+    .map(el => widgets.get(unescapeID(el.id.slice(2))))
+    .filter(w => w != null && w.requiresHiddenCursor());
+
+  if(hoveredWidgetsWithHiddenCursor.length) {
+    toServer('mouse', { hidden: true, ...ctx });
+  } else {
+    toServer('mouse', { x, y, pressed, target, ...ctx });
+  }
+}
 
 // Whether a press landed on the scrollbar of an element that scrolls its own overflow - the body
 // of a scoreboard with more rounds than fit. offsetX/offsetY are measured from the padding box,
@@ -282,22 +303,25 @@ async function handleInput(name, e, dragTarget) {
     }
   }
 
-  clientPointer.style.top = `${coords.clientY}px`;
-  clientPointer.style.left = `${coords.clientX}px`;
-
-  let hoveredWidgetsWithHiddenCursor = document.elementsFromPoint(coords.clientX, coords.clientY).map(el => widgets.get(unescapeID(el.id.slice(2)))).filter(w => w != null && w.requiresHiddenCursor());
-
   const ctx = { activeOverlay: getCurrentOverlayId(), editMode: getEditMode() };
-  if(hoveredWidgetsWithHiddenCursor.length) {
-    toServer('mouse', { hidden: true, ...ctx });
+  pendingPointerPayload = {
+    clientX: coords.clientX,
+    clientY: coords.clientY,
+    x: Math.round(coords.x),
+    y: Math.round(coords.y),
+    pressed: (e.buttons & 1 == 1) || name == 'touchstart' || name == 'touchmove',
+    target: mouseTarget ? unescapeID(mouseTarget.id.slice(2)) : null,
+    ctx
+  };
+  if(name == 'mousemove' || name == 'touchmove') {
+    if(!pointerRafId)
+      pointerRafId = requestAnimationFrame(flushPointerUpdate);
   } else {
-    toServer('mouse', {
-      x: Math.round(coords.x),
-      y: Math.round(coords.y),
-      pressed: (e.buttons & 1 == 1) || name == 'touchstart' || name == 'touchmove',
-      target: mouseTarget ? unescapeID(mouseTarget.id.slice(2)) : null,
-      ...ctx
-    });
+    if(pointerRafId) {
+      cancelAnimationFrame(pointerRafId);
+      pointerRafId = 0;
+    }
+    flushPointerUpdate();
   }
 }
 
