@@ -22,7 +22,7 @@
 //                   the vocabulary of the existing entries (Old behavior / New behavior /
 //                   Example) so the panel reads as one document.
 //
-// This module is imported by the server (server/fileupdater.mjs) as well as by the client
+// Keep this registry in sync with server/src/updater/legacy_modes.rs.
 // bundle, so it must stay free of browser globals.
 
 export const LEGACY_MODES = {

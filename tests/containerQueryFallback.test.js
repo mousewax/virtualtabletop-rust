@@ -1,5 +1,17 @@
+import fs from 'fs';
 import { parseContainerQueries, evaluateCondition, contentBoxSize } from '../client/js/containerQueryFallback.js';
-import minifyHTML from '../server/minify.mjs';
+
+function readBundleCssList(constName) {
+  const source = fs.readFileSync('server/src/bundle.rs', 'utf8');
+  const match = source.match(new RegExp(`const ${constName}: &\\[&str\\] = &\\[([\\s\\S]*?)\\];`));
+  if(!match)
+    throw new Error(`Could not find ${constName} in server/src/bundle.rs`);
+  return [ ...match[1].matchAll(/"([^"]+)"/g) ].map(m => m[1]);
+}
+
+function concatCss(files, sep) {
+  return files.map(file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '').join(sep);
+}
 
 describe('evaluateCondition', () => {
   const size = { width: 500, height: 300 };
@@ -133,21 +145,12 @@ describe('parseContainerQueries', () => {
 describe('the stylesheets the client is served', () => {
   let sheets;
 
-  beforeAll(async () => {
-    process.env.MINIFYJAVASCRIPT = 'false';  // only the CSS is read below, and terser is slow
-    try {
-      const build = await minifyHTML();
-      sheets = {
-        // as inlined into room.html, i.e. after clean-css and after html-minifier-terser's own
-        // pass over the <style> element - the exact text the fallback parses in the browser
-        room: build.min.match(/<style>([\s\S]*?)<\/style>/)[1],
-        // edit mode appends its sheet from a template literal in initializeEditMode
-        editor: build.editorJSmin.match(/style\.appendChild\(document\.createTextNode\(`([\s\S]*?)`\)\)/)[1]
-      };
-    } finally {
-      delete process.env.MINIFYJAVASCRIPT;
-    }
-  }, 300000);
+  beforeAll(() => {
+    sheets = {
+      room: concatCss(readBundleCssList('CLIENT_CSS'), ''),
+      editor: concatCss(readBundleCssList('EDITOR_CSS'), '\n')
+    };
+  });
 
   test('are read out of the build, not out of an empty match', () => {
     expect(sheets.room.length).toBeGreaterThan(10000);

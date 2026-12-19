@@ -5,6 +5,7 @@ custom.*
 coverage
 node_modules
 save
+server/target
 screenshots
 *.tgz
 *.tmp

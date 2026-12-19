@@ -16,5 +16,6 @@ LICENSE
 node_modules
 README.md
 save
+server/target
 SECURITY.md
 tests

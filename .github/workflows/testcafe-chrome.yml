@@ -70,11 +70,17 @@ jobs:
       with:
         node-version: 22.x
         cache: npm
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: server
     - name: Install dependencies
       run: npm ci
-    - name: Start virtualtabletop server
+    - name: Build and start virtualtabletop server
       run: |
-        npm start &
+        npm run build
+        ./server/target/release/virtualtabletop-server &
         timeout 30 bash -c 'until curl -sf http://localhost:8272 -o /dev/null; do sleep 0.5; done'
     - name: Run TestCafe tests
       uses: DevExpress/testcafe-action@latest

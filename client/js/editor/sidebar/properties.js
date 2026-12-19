@@ -91,7 +91,7 @@ function parseRankRange(rankRange) {
 // The size a card gets from the picture it shows: the ratio of one image - or of one cell of the grid a sheet
 // is cut into - with its longer side scaled to 160, the height of a standard card. Keeping the ratio is what
 // stops the faces from being stretched, and the fixed longer side keeps the cards at a usable size on the
-// table. This is the same rule the Tabletop Simulator importer sizes its cards by (server/ttsimport.mjs).
+// table. This is the same rule the Tabletop Simulator importer sizes its cards by (server/src/importers/tts.rs).
 function cardSizeFromImage(imageWidth, imageHeight, columns=1, rows=1) {
   // A picture the browser has not decoded yet - or cannot decode at all - has no size to take a ratio from,
   // and dividing a placeholder by the grid would invent one out of the row and column numbers. Fall back to

@@ -1,0 +1,51 @@
+[package]
+name = "virtualtabletop-server"
+version = "0.5.0"
+edition = "2021"
+description = "Server for virtualtabletop.io"
+
+[lib]
+name = "vtt_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "virtualtabletop-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws", "json", "macros"] }
+bytes = "1"
+bson = "2"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+crc32fast = "1"
+dashmap = "6"
+fancy-regex = "0.14"
+flate2 = "1"
+futures-util = "0.3"
+hex = "0.4"
+httpdate = "1"
+indexmap = "2"
+parking_lot = "0.12"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+urlencoding = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+tokio-tungstenite = "0.29"
+tower = { version = "0.5", features = ["util"] }

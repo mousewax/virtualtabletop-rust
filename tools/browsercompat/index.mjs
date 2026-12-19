@@ -206,7 +206,7 @@ export function clientFiles(root = '.', directory = 'client') {
 }
 
 // The dependencies that reach the browser unchanged: dompurify is inlined into the bundle by
-// server/minify.mjs, fflate is served from node_modules as /scripts/fflate. They are part of
+// server/src/bundle.rs, fflate is served from node_modules as /scripts/fflate. They are part of
 // what the browser has to run, so a bump that raises their language level has to show up here.
 export function bundledFiles(root = '.') {
   const files = [
@@ -215,10 +215,10 @@ export function bundledFiles(root = '.') {
   ];
   // A bump that moves one of these is the very thing this is here to catch, so a path that is
   // no longer there has to be an error - dropping it would leave a green check over a file
-  // nobody looked at. The same paths are in server/minify.mjs and need the same correction.
+  // nobody looked at. The same paths are in server/src/bundle.rs and need the same correction.
   for(const file of files)
     if(!existsSync(join(root, file)))
-      throw new Error(`${file} is not there anymore - update the path here and in server/minify.mjs`);
+      throw new Error(`${file} is not there anymore - update the path here and in server/src/bundle.rs`);
   return files;
 }
 

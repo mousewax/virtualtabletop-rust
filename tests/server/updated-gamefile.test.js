@@ -1,8 +1,9 @@
 import fs from 'fs';
 import os from 'os';
 
-import { VERSION } from '../../server/fileupdater.mjs';
 import { readUpdatedGameFile } from '../../validator/updated_gamefile.js';
+
+const VERSION = 24;
 
 // The validator judges what a game does, and what it does is what the file updater
 // produces: a save on disk still says what it said when it was written, while the room

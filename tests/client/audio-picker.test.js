@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-// audio.js belongs to the room bundle, which server/minify.mjs concatenates - so
+// audio.js belongs to the room bundle, which server/src/bundle.rs concatenates - so
 // it uses the helpers of the other files as globals instead of importing them.
 // Evaluate its source with stubs for the ones the picker needs, the way the
 // property input tests do for the editor files.

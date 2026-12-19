@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-// The editor files are plain scripts that get concatenated by server/minify.mjs, so evaluate the source (up to
+// The editor files are plain scripts that get concatenated by server/src/bundle.rs, so evaluate the source (up to
 // the instance it creates at the end, which would need the whole editor around it) and grab the class.
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(dir, '../../client/js/editor/deckeditor.js'), 'utf8');

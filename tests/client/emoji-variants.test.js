@@ -1,13 +1,24 @@
+import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { jest } from '@jest/globals'; // the ES module build has no globals of its own
 
 import { enableEmojiVariantFlyouts, closeEmojiVariantFlyout, emojiSkinToneVariants, collapseEmojiVariants, expandEmojiVariants, loadEmojiVariants } from '../../client/js/emojivariants.js';
 import { emojiToFilename } from '../../client/js/symbols.js';
-import { readEmojiVariants } from '../../server/emojivariants.mjs';
 
-// the real thing the picker asks the server for, from the server's own code rather than from a
-// second listing of the same directory that could drift away from it
+const EMOJI_FILE = /^emoji_u([0-9a-f]{4,5}(?:_[0-9a-f]{4,5})*)\.svg$/;
+const SKIN_TONE = /^1f3f[b-f]$/;
+
+function readEmojiVariants(directory) {
+  if(!fs.existsSync(directory))
+    return [];
+  return fs.readdirSync(directory)
+    .map(name => name.match(EMOJI_FILE))
+    .filter(match => match && match[1].split('_').some(cp => SKIN_TONE.test(cp)))
+    .map(match => match[1].split('_').map(cp => parseInt(cp, 16).toString(16).padStart(4, '0')).join('_'));
+}
+
+// Read directly from assets/noto-emoji so the picker is tested against the real artwork directory
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const variantList = readEmojiVariants(path.join(dir, '../../assets/noto-emoji'));
 const available = new Set(variantList);

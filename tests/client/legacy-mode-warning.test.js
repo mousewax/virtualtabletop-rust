@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 
 import { LEGACY_MODES } from '../../client/js/legacymoderegistry.js';
 
-// The editor files are plain scripts that get concatenated by server/minify.mjs, so evaluate the
+// The editor files are plain scripts that get concatenated by server/src/bundle.rs, so evaluate the
 // source with the few things it reaches for outside itself handed in.
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const source = fs.readFileSync(path.join(dir, '../../client/js/editor/legacyModeWarning.js'), 'utf8');

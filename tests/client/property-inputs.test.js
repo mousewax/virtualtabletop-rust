@@ -5,7 +5,7 @@ import { fileURLToPath } from 'url';
 import { positionNames, expressionError, expressionNames } from '../../client/js/expression.js';
 import { asArray } from '../../client/js/domhelpers.js';
 
-// The editor files are plain scripts that get concatenated by server/minify.mjs,
+// The editor files are plain scripts that get concatenated by server/src/bundle.rs,
 // so evaluate the sources and grab the pure helpers from their scope.
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const inputsSource = fs.readFileSync(path.join(dir, '../../client/js/editor/propertyInputs.js'), 'utf8');
