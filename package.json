@@ -65,7 +65,7 @@
     "ws": "^8.18.3"
   },
   "optionalDependencies": {
-    "crawler-user-agents": "^1.21.0"
+    "crawler-user-agents": "^1.95.0"
   },
   "devDependencies": {
     "@mdn/browser-compat-data": "^8.0.10",
