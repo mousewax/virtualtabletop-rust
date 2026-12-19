@@ -68,7 +68,7 @@
     "crawler-user-agents": "^1.21.0"
   },
   "devDependencies": {
-    "@mdn/browser-compat-data": "^8.0.10",
+    "@mdn/browser-compat-data": "^8.1.13",
     "browserslist": "^4.28.8",
     "jest": "^30.2.0",
     "jest-environment-jsdom": "^30.2.0",
