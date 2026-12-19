@@ -9,8 +9,34 @@ function readBundleCssList(constName) {
   return [ ...match[1].matchAll(/"([^"]+)"/g) ].map(m => m[1]);
 }
 
+function stripCssComments(css) {
+  let out = '';
+  let quote = null;
+  for(let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    if(quote) {
+      if(ch === '\\' && i + 1 < css.length) {
+        out += ch + css[++i];
+        continue;
+      }
+      if(ch === quote)
+        quote = null;
+      out += ch;
+    } else if(ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+    } else if(ch === '/' && css[i + 1] === '*') {
+      const end = css.indexOf('*/', i + 2);
+      i = end === -1 ? css.length : end + 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
 function concatCss(files, sep) {
-  return files.map(file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '').join(sep);
+  return stripCssComments(files.map(file => fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '').join(sep));
 }
 
 describe('evaluateCondition', () => {

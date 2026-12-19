@@ -301,7 +301,7 @@ fn build_bundles(config: &Config) -> Result<Bundles> {
     let url_prefix = config.get_str("urlPrefix");
     let client_config_json = serde_json::to_string(&config.client_config())?;
 
-    let room_css = concat_files(root, CLIENT_CSS, "")?;
+    let room_css = strip_css_comments(&concat_files(root, CLIENT_CSS, "")?);
     let room_js = concat_js(root, CLIENT_JS, false)?;
 
     let mut room_html = read_text(root, ROOM_HTML)?;
@@ -318,7 +318,7 @@ fn build_bundles(config: &Config) -> Result<Bundles> {
     room_html = room_html.replacen(" //*** JS ***// ", &room_js, 1);
 
     // Editor JS bundle
-    let editor_css = concat_files(root, EDITOR_CSS, "\n")?;
+    let editor_css = strip_css_comments(&concat_files(root, EDITOR_CSS, "\n")?);
     let editor_html = read_text(root, EDITOR_HTML)?;
     let mut editor_js = concat_js(root, EDITOR_JS, true)?;
 
@@ -380,6 +380,50 @@ fn concat_files(root: &Path, files: &[&str], sep: &str) -> Result<String> {
         parts.push(read_text(root, file)?);
     }
     Ok(parts.join(sep))
+}
+
+/// Remove `/* ... */` CSS comments while preserving quoted string literals.
+/// Keeps the client-side container-query fallback parser free of comment text inside preludes.
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let mut chars = css.chars().peekable();
+    let mut quote: Option<char> = None;
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = quote {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            out.push(ch);
+            continue;
+        }
+
+        if ch == '/' && chars.peek() == Some(&'*') {
+            chars.next();
+            let mut prev = '\0';
+            for c in chars.by_ref() {
+                if prev == '*' && c == '/' {
+                    break;
+                }
+                prev = c;
+            }
+            continue;
+        }
+
+        out.push(ch);
+    }
+
+    out
 }
 
 fn remove_import_statements(js: &str) -> String {
@@ -598,5 +642,18 @@ mod tests {
         assert!(stripped.contains("function foo() {}"));
         assert!(stripped.contains("class Bar {}"));
         assert!(stripped.contains("const x = 1;"));
+    }
+
+    #[test]
+    fn strips_css_comments_without_touching_strings() {
+        let css = r#"/* top */
+#roomArea { content: "/* keep */"; /* drop */ color: red; }
+/* trailing"#;
+        let stripped = strip_css_comments(css);
+        assert!(!stripped.contains("top"));
+        assert!(!stripped.contains("drop"));
+        assert!(!stripped.contains("trailing"));
+        assert!(stripped.contains(r#"content: "/* keep */""#));
+        assert!(stripped.contains("color: red;"));
     }
 }
