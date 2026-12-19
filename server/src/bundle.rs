@@ -56,6 +56,8 @@ const CLIENT_JS: &[&str] = &[
     "client/js/domhelpers.js",
     "client/js/calculateLayout.js",
     "client/js/connection.js",
+    "client/js/publiclibrary.js",
+    "client/js/statecache.js",
     "client/js/overlays/status.js",
     "client/js/deltamonitor.js",
     "client/js/serverstate.js",
@@ -186,18 +188,28 @@ static EDITOR_HTML_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"["']\s*//\*\*\*\s*HTML\s*\*\*\*//\s*["']"#).expect("valid editor html marker")
 });
 
-const CACHE_FORMAT: u32 = 1;
+const CACHE_FORMAT: u32 = 2;
 const CACHE_ENTRIES: usize = 5;
+const BROTLI_QUALITY: u32 = 6;
+const BROTLI_LGWIN: u32 = 22;
 
 #[derive(Clone)]
 pub struct Bundles {
     pub room_html: Bytes,
     pub room_html_gz: Bytes,
+    pub room_html_br: Bytes,
+    pub room_html_etag: String,
     pub editor_js: Bytes,
     pub editor_js_gz: Bytes,
+    pub editor_js_br: Bytes,
+    pub editor_js_etag: String,
     pub fflate_js: Bytes,
     pub fflate_js_gz: Bytes,
+    pub fflate_js_br: Bytes,
+    pub fflate_js_etag: String,
     pub symbols_json_gz: Bytes,
+    pub symbols_json_br: Bytes,
+    pub symbols_json_etag: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -213,16 +225,26 @@ struct CacheSizes {
     room_html: usize,
     #[serde(rename = "room.html.gz")]
     room_html_gz: usize,
+    #[serde(rename = "room.html.br")]
+    room_html_br: usize,
     #[serde(rename = "edit.js")]
     editor_js: usize,
     #[serde(rename = "edit.js.gz")]
     editor_js_gz: usize,
+    #[serde(rename = "edit.js.br")]
+    editor_js_br: usize,
     #[serde(rename = "fflate.js")]
     fflate_js: usize,
     #[serde(rename = "fflate.js.gz")]
     fflate_js_gz: usize,
+    #[serde(rename = "fflate.js.br")]
+    fflate_js_br: usize,
     #[serde(rename = "symbols.json.gz")]
     symbols_json_gz: usize,
+    #[serde(rename = "symbols.json.br")]
+    symbols_json_br: usize,
+    #[serde(rename = "symbols.json.etag")]
+    symbols_json_etag: String,
 }
 
 impl Bundles {
@@ -338,18 +360,34 @@ fn build_bundles(config: &Config) -> Result<Bundles> {
     let fflate_js_bytes = Bytes::from(fflate_bytes);
 
     let room_html_gz = gzip_bytes(&room_html_bytes)?;
+    let room_html_br = brotli_bytes(&room_html_bytes)?;
+    let room_html_etag = weak_etag(&room_html_bytes);
     let editor_js_gz = gzip_bytes(&editor_js_bytes)?;
+    let editor_js_br = brotli_bytes(&editor_js_bytes)?;
+    let editor_js_etag = weak_etag(&editor_js_bytes);
     let fflate_js_gz = gzip_bytes(&fflate_js_bytes)?;
+    let fflate_js_br = brotli_bytes(&fflate_js_bytes)?;
+    let fflate_js_etag = weak_etag(&fflate_js_bytes);
     let symbols_json_gz = gzip_bytes(&symbols_bytes)?;
+    let symbols_json_br = brotli_bytes(&symbols_bytes)?;
+    let symbols_json_etag = weak_etag(&symbols_bytes);
 
     Ok(Bundles {
         room_html: room_html_bytes,
         room_html_gz,
+        room_html_br,
+        room_html_etag,
         editor_js: editor_js_bytes,
         editor_js_gz,
+        editor_js_br,
+        editor_js_etag,
         fflate_js: fflate_js_bytes,
         fflate_js_gz,
+        fflate_js_br,
+        fflate_js_etag,
         symbols_json_gz,
+        symbols_json_br,
+        symbols_json_etag,
     })
 }
 
@@ -469,6 +507,22 @@ fn gzip_bytes(input: &[u8]) -> Result<Bytes> {
     Ok(Bytes::from(encoder.finish()?))
 }
 
+fn brotli_bytes(input: &[u8]) -> Result<Bytes> {
+    let mut out = Vec::new();
+    {
+        let mut encoder =
+            brotli::CompressorWriter::new(&mut out, 4096, BROTLI_QUALITY, BROTLI_LGWIN);
+        encoder.write_all(input)?;
+    }
+    Ok(Bytes::from(out))
+}
+
+fn weak_etag(input: &[u8]) -> String {
+    let digest = Sha256::digest(input);
+    let hex_full = hex::encode(digest);
+    format!("W/\"{}\"", &hex_full[..16])
+}
+
 fn stamp(hasher: &mut Sha256, s: &str) {
     hasher.update(s.as_bytes());
     hasher.update([0u8]);
@@ -539,14 +593,34 @@ fn load_from_cache(entry_dir: &Path, expected_key: &str) -> Result<Bundles> {
         Ok(Bytes::from(data))
     };
 
+    let room_html = read_checked("room.html", entry.sizes.room_html)?;
+    let room_html_gz = read_checked("room.html.gz", entry.sizes.room_html_gz)?;
+    let room_html_br = read_checked("room.html.br", entry.sizes.room_html_br)?;
+    let editor_js = read_checked("edit.js", entry.sizes.editor_js)?;
+    let editor_js_gz = read_checked("edit.js.gz", entry.sizes.editor_js_gz)?;
+    let editor_js_br = read_checked("edit.js.br", entry.sizes.editor_js_br)?;
+    let fflate_js = read_checked("fflate.js", entry.sizes.fflate_js)?;
+    let fflate_js_gz = read_checked("fflate.js.gz", entry.sizes.fflate_js_gz)?;
+    let fflate_js_br = read_checked("fflate.js.br", entry.sizes.fflate_js_br)?;
+    let symbols_json_gz = read_checked("symbols.json.gz", entry.sizes.symbols_json_gz)?;
+    let symbols_json_br = read_checked("symbols.json.br", entry.sizes.symbols_json_br)?;
+
     Ok(Bundles {
-        room_html: read_checked("room.html", entry.sizes.room_html)?,
-        room_html_gz: read_checked("room.html.gz", entry.sizes.room_html_gz)?,
-        editor_js: read_checked("edit.js", entry.sizes.editor_js)?,
-        editor_js_gz: read_checked("edit.js.gz", entry.sizes.editor_js_gz)?,
-        fflate_js: read_checked("fflate.js", entry.sizes.fflate_js)?,
-        fflate_js_gz: read_checked("fflate.js.gz", entry.sizes.fflate_js_gz)?,
-        symbols_json_gz: read_checked("symbols.json.gz", entry.sizes.symbols_json_gz)?,
+        room_html_etag: weak_etag(&room_html),
+        room_html,
+        room_html_gz,
+        room_html_br,
+        editor_js_etag: weak_etag(&editor_js),
+        editor_js,
+        editor_js_gz,
+        editor_js_br,
+        fflate_js_etag: weak_etag(&fflate_js),
+        fflate_js,
+        fflate_js_gz,
+        fflate_js_br,
+        symbols_json_gz,
+        symbols_json_br,
+        symbols_json_etag: entry.sizes.symbols_json_etag,
     })
 }
 
@@ -558,11 +632,15 @@ fn store_in_cache(cache_dir: &Path, key: &str, bundles: &Bundles) -> Result<()> 
     let res = (|| -> Result<()> {
         fs::write(temp_dir.join("room.html"), &bundles.room_html)?;
         fs::write(temp_dir.join("room.html.gz"), &bundles.room_html_gz)?;
+        fs::write(temp_dir.join("room.html.br"), &bundles.room_html_br)?;
         fs::write(temp_dir.join("edit.js"), &bundles.editor_js)?;
         fs::write(temp_dir.join("edit.js.gz"), &bundles.editor_js_gz)?;
+        fs::write(temp_dir.join("edit.js.br"), &bundles.editor_js_br)?;
         fs::write(temp_dir.join("fflate.js"), &bundles.fflate_js)?;
         fs::write(temp_dir.join("fflate.js.gz"), &bundles.fflate_js_gz)?;
+        fs::write(temp_dir.join("fflate.js.br"), &bundles.fflate_js_br)?;
         fs::write(temp_dir.join("symbols.json.gz"), &bundles.symbols_json_gz)?;
+        fs::write(temp_dir.join("symbols.json.br"), &bundles.symbols_json_br)?;
 
         let entry = CacheEntry {
             format: CACHE_FORMAT,
@@ -570,11 +648,16 @@ fn store_in_cache(cache_dir: &Path, key: &str, bundles: &Bundles) -> Result<()> 
             sizes: CacheSizes {
                 room_html: bundles.room_html.len(),
                 room_html_gz: bundles.room_html_gz.len(),
+                room_html_br: bundles.room_html_br.len(),
                 editor_js: bundles.editor_js.len(),
                 editor_js_gz: bundles.editor_js_gz.len(),
+                editor_js_br: bundles.editor_js_br.len(),
                 fflate_js: bundles.fflate_js.len(),
                 fflate_js_gz: bundles.fflate_js_gz.len(),
+                fflate_js_br: bundles.fflate_js_br.len(),
                 symbols_json_gz: bundles.symbols_json_gz.len(),
+                symbols_json_br: bundles.symbols_json_br.len(),
+                symbols_json_etag: bundles.symbols_json_etag.clone(),
             },
         };
         fs::write(temp_dir.join("entry.json"), serde_json::to_vec(&entry)?)?;

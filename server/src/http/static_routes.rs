@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::header::{CONTENT_ENCODING, CONTENT_TYPE, VARY};
+use axum::http::header::{CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, VARY};
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use regex::Regex;
@@ -15,7 +15,9 @@ use tower::ServiceExt;
 use tower_http::services::ServeFile;
 
 use crate::app::AppState;
-use crate::http::{accepts_gzip, set_cache_headers};
+use crate::http::{
+    check_etag_response, negotiated_encoding, set_cache_headers, weak_etag, NegotiatedEncoding,
+};
 
 static ROOM_ID_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_-]+$").expect("valid room id regex"));
@@ -30,14 +32,24 @@ pub async fn root_redirect(State(state): State<Arc<AppState>>) -> Response {
     (StatusCode::FOUND, headers).into_response()
 }
 
-pub async fn fonts_css(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+pub async fn fonts_css(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let path = state.config.root().join("client/css/fonts.css");
-    let mut res = match ServeFile::new(path).oneshot(req).await {
-        Ok(r) => r.into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    let Ok(bytes) = tokio::fs::read(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-    set_cache_headers(res.headers_mut(), 300);
-    res
+    let etag = weak_etag(&bytes);
+    let mut res_headers = HeaderMap::new();
+    res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/css"));
+    if let Some(not_mod) = check_etag_response(
+        &headers,
+        &mut res_headers,
+        &etag,
+        "public, max-age=300, must-revalidate",
+        true,
+    ) {
+        return not_mod;
+    }
+    (StatusCode::OK, res_headers, bytes).into_response()
 }
 
 pub async fn fonts_dir_index(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
@@ -55,17 +67,38 @@ pub async fn symbols_json(
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
-    if accepts_gzip(&headers) {
-        let mut res_headers = HeaderMap::new();
-        res_headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-        res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        return (
-            StatusCode::OK,
-            res_headers,
-            state.bundles.symbols_json_gz.clone(),
-        )
-            .into_response();
+    let mut res_headers = HeaderMap::new();
+    res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(not_mod) = check_etag_response(
+        &headers,
+        &mut res_headers,
+        &state.bundles.symbols_json_etag,
+        "no-cache",
+        true,
+    ) {
+        return not_mod;
+    }
+
+    match negotiated_encoding(&headers) {
+        NegotiatedEncoding::Brotli => {
+            res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+            return (
+                StatusCode::OK,
+                res_headers,
+                state.bundles.symbols_json_br.clone(),
+            )
+                .into_response();
+        }
+        NegotiatedEncoding::Gzip => {
+            res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            return (
+                StatusCode::OK,
+                res_headers,
+                state.bundles.symbols_json_gz.clone(),
+            )
+                .into_response();
+        }
+        NegotiatedEncoding::Identity => {}
     }
 
     let path = state.config.root().join("assets/fonts/symbols.json");
@@ -75,6 +108,11 @@ pub async fn symbols_json(
     };
     res.headers_mut()
         .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    res.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(etag_val) = HeaderValue::from_str(&state.bundles.symbols_json_etag) {
+        res.headers_mut().insert(axum::http::header::ETAG, etag_val);
+    }
     res
 }
 
@@ -94,8 +132,10 @@ pub async fn script_handler(
     send_minified(
         &headers,
         res_headers,
+        &state.bundles.fflate_js_etag,
         state.bundles.fflate_js.clone(),
         state.bundles.fflate_js_gz.clone(),
+        state.bundles.fflate_js_br.clone(),
     )
 }
 
@@ -110,6 +150,7 @@ pub async fn edit_js(
         res_headers.insert("x-server-start", val);
     }
 
+    // Check serverStart mismatch -> 409 Conflict BEFORE evaluating If-None-Match (304).
     if let Some(requested_start) = query.get("serverStart") {
         if requested_start != &state.server_start.to_string() {
             let msg = format!(
@@ -123,8 +164,10 @@ pub async fn edit_js(
     send_minified(
         &headers,
         res_headers,
+        &state.bundles.editor_js_etag,
         state.bundles.editor_js.clone(),
         state.bundles.editor_js_gz.clone(),
+        state.bundles.editor_js_br.clone(),
     )
 }
 
@@ -239,8 +282,10 @@ fn serve_room_html(
     send_minified(
         headers,
         res_headers,
+        &state.bundles.room_html_etag,
         state.bundles.room_html.clone(),
         state.bundles.room_html_gz.clone(),
+        state.bundles.room_html_br.clone(),
     )
 }
 
@@ -341,15 +386,26 @@ fn read_active_game_meta(state: &AppState, room_id: &str) -> Option<Value> {
 fn send_minified(
     req_headers: &HeaderMap,
     mut res_headers: HeaderMap,
+    etag: &str,
     plain: bytes::Bytes,
     gzipped: bytes::Bytes,
+    brotli: bytes::Bytes,
 ) -> Response {
-    res_headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
-    if accepts_gzip(req_headers) {
-        res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
-        (StatusCode::OK, res_headers, gzipped).into_response()
-    } else {
-        (StatusCode::OK, res_headers, plain).into_response()
+    if let Some(not_mod) =
+        check_etag_response(req_headers, &mut res_headers, etag, "no-cache", true)
+    {
+        return not_mod;
+    }
+    match negotiated_encoding(req_headers) {
+        NegotiatedEncoding::Brotli => {
+            res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+            (StatusCode::OK, res_headers, brotli).into_response()
+        }
+        NegotiatedEncoding::Gzip => {
+            res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            (StatusCode::OK, res_headers, gzipped).into_response()
+        }
+        NegotiatedEncoding::Identity => (StatusCode::OK, res_headers, plain).into_response(),
     }
 }
 

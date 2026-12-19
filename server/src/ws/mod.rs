@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use crate::app::AppState;
 use crate::logging;
 use crate::room::actor::RoomCommand;
-use crate::room::state::OutboundMessage;
+use crate::room::state::{ClientCapabilities, OutboundMessage, ResumeRequest};
 
 const CLIENT_OUTBOUND_CAPACITY: usize = 512;
 
@@ -73,10 +73,7 @@ async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
             if lag_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(lag_ms)).await;
             }
-            let Ok(text) = serde_json::to_string(&msg) else {
-                continue;
-            };
-            if ws_sender.send(Message::Text(text.into())).await.is_err() {
+            if ws_sender.send(Message::Text(msg.json)).await.is_err() {
                 break;
             }
         }
@@ -154,6 +151,8 @@ async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let caps = ClientCapabilities::from_join_args(&args);
+            let resume = ResumeRequest::from_join_args(&args);
 
             if let Some(handle) = app.rooms.ensure_room(&room_id, app.clone()).await {
                 let session_id = app.next_session_id();
@@ -162,6 +161,8 @@ async fn handle_socket(socket: WebSocket, app: Arc<AppState>) {
                     .send(RoomCommand::AddPlayer {
                         session_id,
                         name: player_name,
+                        caps,
+                        resume,
                         tx: out_tx.clone(),
                     })
                     .await

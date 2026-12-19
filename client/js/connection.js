@@ -1,6 +1,8 @@
+const CLIENT_CAPABILITIES = { plSplit: 1, stateResume: 1 };
 let lastTimeout = 1000;
 let connection;
 let serverStart = null;
+let serverCaps = {};
 let userNavigatedAway = false;
 let outdated = false;
 let editModeAttempts = 0;
@@ -22,9 +24,21 @@ export function startWebSocket() {
   console.log(`connecting to ${url}`);
   connection = new WebSocket(url);
 
-  connection.onopen = () => {
+  connection.onopen = async () => {
+    serverCaps = {};
     if(!urlProperties.askID) {
-      toServer('room', { playerName, roomID });
+      if(typeof hasInMemoryRoomState === 'function' && typeof preloadRoomSnapshot === 'function' && !hasInMemoryRoomState()) {
+        try {
+          await preloadRoomSnapshot(roomID);
+        } catch {}
+      }
+      const joinArgs = { playerName, roomID, capabilities: CLIENT_CAPABILITIES };
+      if(typeof getResumeRequest === 'function' && typeof hasPendingDeltas === 'function') {
+        const resume = getResumeRequest(roomID, hasPendingDeltas());
+        if(resume)
+          joinArgs.resume = resume;
+      }
+      toServer('room', joinArgs);
       if(urlProperties.trace)
         toServer('enableTrace');
     }
@@ -72,6 +86,8 @@ export function startWebSocket() {
         connection.close();
       }
       serverStart = args;
+    } else if(func == 'serverCaps') {
+      serverCaps = args || {};
     }
 
     for(const callback of (messageCallbacks[func] || []))

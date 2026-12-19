@@ -153,9 +153,9 @@ async fn static_fonts_symbols_and_scripts_endpoints() {
     assert_eq!(fonts_res.status(), StatusCode::OK);
     assert_eq!(
         fonts_res.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=300"
+        "public, max-age=300, must-revalidate"
     );
-    assert!(fonts_res.headers().get(header::EXPIRES).is_some());
+    assert!(fonts_res.headers().get(header::ETAG).is_some());
 
     let sym_res = app
         .clone()
@@ -226,9 +226,40 @@ async fn assets_and_assetcheck_parity() {
     );
     assert_eq!(
         get_res.headers().get(header::CACHE_CONTROL).unwrap(),
-        "public, max-age=30000000"
+        "public, max-age=31536000, immutable"
     );
+    let asset_etag = get_res
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     assert_eq!(read_body_bytes(get_res).await, png);
+
+    let asset_304 = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/assets/{asset_name}"))
+                .header(header::IF_NONE_MATCH, &asset_etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(asset_304.status(), StatusCode::NOT_MODIFIED);
+
+    let missing_304 = app
+        .clone()
+        .oneshot(
+            Request::get("/assets/999999_1")
+                .header(header::IF_NONE_MATCH, "*")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(missing_304.status(), StatusCode::NOT_FOUND);
 
     let check_res = app
         .oneshot(
@@ -368,4 +399,156 @@ async fn library_decks_widgets_emoji_and_state_endpoints() {
         serde_json::from_slice(&read_body_bytes(state_no_meta).await).unwrap();
     assert!(no_meta_json.get("_meta").is_none());
     assert_eq!(no_meta_json["w1"]["id"], "w1");
+}
+
+#[tokio::test]
+async fn phase_a_brotli_etag_304_and_binary_skip() {
+    let (app, _tmp, server_start) = build_test_app();
+
+    // room.html serves Brotli and honors ETag/304.
+    let br_room = app
+        .clone()
+        .oneshot(
+            Request::get("/myroom")
+                .header(header::ACCEPT_ENCODING, "gzip, br")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(br_room.status(), StatusCode::OK);
+    assert_eq!(
+        br_room.headers().get(header::CONTENT_ENCODING).unwrap(),
+        "br"
+    );
+    let room_etag = br_room
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        br_room.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-cache"
+    );
+    let room_304 = app
+        .clone()
+        .oneshot(
+            Request::get("/myroom")
+                .header(header::ACCEPT_ENCODING, "br")
+                .header(header::IF_NONE_MATCH, &room_etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(room_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(room_304.headers().get(header::ETAG).unwrap(), &room_etag);
+
+    // edit.js checks serverStart 409 BEFORE If-None-Match 304, and preserves x-server-start on 304.
+    let edit_ok = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/edit.js?serverStart={server_start}"))
+                .header(header::ACCEPT_ENCODING, "br")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(edit_ok.status(), StatusCode::OK);
+    assert_eq!(
+        edit_ok.headers().get(header::CONTENT_ENCODING).unwrap(),
+        "br"
+    );
+    let edit_etag = edit_ok
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let edit_304 = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/edit.js?serverStart={server_start}"))
+                .header(header::IF_NONE_MATCH, &edit_etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(edit_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(
+        edit_304.headers().get("x-server-start").unwrap(),
+        &server_start.to_string()
+    );
+    let edit_409 = app
+        .clone()
+        .oneshot(
+            Request::get("/edit.js?serverStart=1")
+                .header(header::IF_NONE_MATCH, &edit_etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(edit_409.status(), StatusCode::CONFLICT);
+
+    // /api/library/decks is dynamically compressed via CompressionLayer and supports 304.
+    let decks_gz = app
+        .clone()
+        .oneshot(
+            Request::get("/api/library/decks")
+                .header(header::ACCEPT_ENCODING, "gzip")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(decks_gz.status(), StatusCode::OK);
+    assert_eq!(
+        decks_gz.headers().get(header::CONTENT_ENCODING).unwrap(),
+        "gzip"
+    );
+    let decks_etag = decks_gz
+        .headers()
+        .get(header::ETAG)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let decks_bytes = gunzip(&read_body_bytes(decks_gz).await);
+    let decks_json: Vec<Value> = serde_json::from_slice(&decks_bytes).expect("parse decks");
+    assert!(!decks_json.is_empty());
+
+    let decks_304 = app
+        .clone()
+        .oneshot(
+            Request::get("/api/library/decks")
+                .header(header::IF_NONE_MATCH, &decks_etag)
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(decks_304.status(), StatusCode::NOT_MODIFIED);
+
+    // Static binary file under /i/ gets Cache-Control and is NOT compressed.
+    let png_res = app
+        .oneshot(
+            Request::get("/i/branding/android-512.png")
+                .header(header::ACCEPT_ENCODING, "br, gzip")
+                .body(Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("res");
+    assert_eq!(png_res.status(), StatusCode::OK);
+    assert!(png_res.headers().get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(
+        png_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=300, must-revalidate"
+    );
 }

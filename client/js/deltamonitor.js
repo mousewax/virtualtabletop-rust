@@ -43,6 +43,10 @@ export function stateReceived(now = Date.now()) {
   return changesLost;
 }
 
+export function hasPendingDeltas() {
+  return pendingDeltas.length > 0;
+}
+
 export function connectionStatus(now = Date.now()) {
   // while the websocket is known-closed, the reconnect loop with its "Reconnecting..." status
   // handles recovery - the escalation below only targets zombie connections that stay open

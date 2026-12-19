@@ -1,6 +1,6 @@
 import { toServer, onMessage, onConnectionClose } from './connection.js';
 import { setConnectionState, setStatusMessage, updateStatus } from './overlays/status.js';
-import { connectionClosed, connectionStatus, deltaConfirmed, deltaSent, monitorTick, stateReceived } from './deltamonitor.js';
+import { connectionClosed, connectionStatus, deltaConfirmed, deltaSent, hasPendingDeltas, monitorTick, stateReceived } from './deltamonitor.js';
 import { $, $a, onLoad, unescapeID, mapAssetURLs } from './domhelpers.js';
 import { getElementTransformRelativeTo } from './geometry.js';
 import { setViewportSize } from './calculateLayout.js';
@@ -514,12 +514,54 @@ function sendRawDelta(delta) {
   refreshConnectionStatus();
 }
 
+function buildCleanSnapshot() {
+  const widgetMap = {};
+  for(const [ id, w ] of widgets)
+    widgetMap[id] = w.unalteredState;
+  return {
+    widgets: widgetMap,
+    gameSettings: currentGameSettings || {}
+  };
+}
+
 function receiveDeltaFromServer(delta) {
   deltaID = delta.id;
   receiveDelta(delta);
+  markDeltaConfirmed(delta.id);
+  scheduleSnapshotSave(roomID, hasPendingDeltas, buildCleanSnapshot);
 }
 
-function receiveStateFromServer(args) {
+function receiveResumeOk(args) {
+  if(!args || typeof args.stateEpoch !== 'number' || typeof args.deltaID !== 'number' || !Array.isArray(args.deltas))
+    return;
+
+  if(!hasInMemoryRoomState()) {
+    const snap = getPreloadedSnapshot(args.stateEpoch);
+    if(!snap || !snap.widgets) {
+      // Defensive fallback: ask server for a clean full state if local snapshot vanished.
+      return;
+    }
+    const reconstructed = Object.assign({}, snap.widgets, {
+      _meta: {
+        deltaID: snap.deltaID,
+        stateEpoch: args.stateEpoch,
+        gameSettings: snap.gameSettings || {}
+      }
+    });
+    receiveStateFromServer(reconstructed, true);
+  }
+
+  for(const d of args.deltas)
+    receiveDeltaFromServer(d);
+
+  markStateConfirmed(args.stateEpoch, args.deltaID);
+  deltaID = args.deltaID;
+  stateReceived();
+  refreshConnectionStatus();
+  scheduleSnapshotSave(roomID, hasPendingDeltas, buildCleanSnapshot);
+}
+
+function receiveStateFromServer(args, isResumeHydrate = false) {
   addStateEntryToUndoProtocol(args);
 
   // these might only be updated _after_ loading the state but some of the legacy modes need to be applied immediately
@@ -617,7 +659,11 @@ function receiveStateFromServer(args) {
     overlayShownForEmptyRoom = true;
   }
 
-  toServer('confirm');
+  if(!isResumeHydrate)
+    toServer('confirm');
+
+  markStateConfirmed(args._meta.stateEpoch, args._meta.deltaID);
+  scheduleSnapshotSave(roomID, hasPendingDeltas, buildCleanSnapshot);
 
   if(typeof jeEnabled != 'undefined' && jeEnabled)
     jeApplyState(args);
@@ -985,8 +1031,11 @@ onLoad(function() {
     if(args && args.id)
       deltaConfirmed(args.id);
     refreshConnectionStatus();
+    if(!hasPendingDeltas())
+      scheduleSnapshotSave(roomID, hasPendingDeltas, buildCleanSnapshot);
   });
   onMessage('state', receiveStateFromServer);
+  onMessage('resumeOk', receiveResumeOk);
   onMessage('showInput', receiveShowInput);
   onMessage('hideInput', receiveHideInput);
   onMessage('inputResult', receiveInputResult);
@@ -1002,6 +1051,11 @@ onLoad(function() {
   onConnectionClose(function() {
     connectionClosed();
     refreshConnectionStatus();
+  });
+  window.addEventListener('pagehide', () => flushSnapshotSave(roomID, hasPendingDeltas, buildCleanSnapshot));
+  document.addEventListener('visibilitychange', () => {
+    if(document.visibilityState === 'hidden')
+      flushSnapshotSave(roomID, hasPendingDeltas, buildCleanSnapshot);
   });
   // only this tick may trigger the reload: it is the one that notices a suspended tab
   setInterval(function() {

@@ -3,7 +3,7 @@ use std::sync::LazyLock;
 
 use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, State};
-use axum::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_TYPE};
+use axum::http::header::{ACCESS_CONTROL_ALLOW_ORIGIN, CONTENT_ENCODING, CONTENT_TYPE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use rand::Rng;
@@ -15,6 +15,7 @@ use crate::app::AppState;
 use crate::error::AppError;
 use crate::file_writer::write_file_atomic;
 use crate::http::state::send_download_response;
+use crate::http::{check_etag_response, negotiated_encoding, weak_etag, NegotiatedEncoding};
 use crate::importers;
 use crate::room::actor::RoomCommand;
 use crate::updater;
@@ -39,8 +40,106 @@ fn random_share_id() -> String {
         .collect()
 }
 
+/// `GET /api/publicLibrary` — static content-hashed Public Library catalog (no volatile stats).
+pub async fn get_public_library(
+    State(state): State<Arc<AppState>>,
+    req_headers: HeaderMap,
+) -> Response {
+    let catalog = if let Some(cached) = state.public_library.try_get_static_catalog() {
+        cached
+    } else {
+        let state_clone = state.clone();
+        match tokio::task::spawn_blocking(move || {
+            state_clone
+                .public_library
+                .get_static_catalog(&state_clone.config)
+        })
+        .await
+        {
+            Ok(c) => c,
+            Err(_) => {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error")
+                    .into_response();
+            }
+        }
+    };
+
+    let etag = format!("W/\"{}\"", catalog.pl_hash);
+    let mut res_headers = HeaderMap::new();
+    res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(not_mod) =
+        check_etag_response(&req_headers, &mut res_headers, &etag, "no-cache", true)
+    {
+        return not_mod;
+    }
+
+    match negotiated_encoding(&req_headers) {
+        NegotiatedEncoding::Brotli => {
+            res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("br"));
+            (StatusCode::OK, res_headers, catalog.json_br.clone()).into_response()
+        }
+        NegotiatedEncoding::Gzip => {
+            res_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            (StatusCode::OK, res_headers, catalog.json_gz.clone()).into_response()
+        }
+        NegotiatedEncoding::Identity => {
+            (StatusCode::OK, res_headers, catalog.json.clone()).into_response()
+        }
+    }
+}
+
+/// `GET /api/publicLibrary/stats` — sparse volatile `stars` and `timePlayed` keyed by `publicLibrary` path.
+pub async fn get_public_library_stats(
+    State(state): State<Arc<AppState>>,
+    req_headers: HeaderMap,
+) -> Response {
+    let cur_version = state.statistics.version();
+    let cur_etag = format!("W/\"plstats-{cur_version}\"");
+    let mut res_headers = HeaderMap::new();
+    res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(not_mod) =
+        check_etag_response(&req_headers, &mut res_headers, &cur_etag, "no-cache", true)
+    {
+        return not_mod;
+    }
+
+    let (version, stats) = state.statistics.sparse_stats();
+    let etag = format!("W/\"plstats-{version}\"");
+    if version != cur_version {
+        if let Some(not_mod) =
+            check_etag_response(&req_headers, &mut res_headers, &etag, "no-cache", true)
+        {
+            return not_mod;
+        }
+    }
+    let payload = json!({
+        "statsVersion": version,
+        "stats": stats,
+    });
+    match serde_json::to_vec(&payload) {
+        Ok(bytes) => (StatusCode::OK, res_headers, bytes).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
+    }
+}
+
 /// `GET /api/library/decks`
-pub async fn get_library_decks(State(state): State<Arc<AppState>>) -> Response {
+pub async fn get_library_decks(
+    State(state): State<Arc<AppState>>,
+    req_headers: HeaderMap,
+) -> Response {
+    let etag = format!(
+        "W/\"decks-{}-{}\"",
+        state.public_library.decks_cache_version(),
+        state.statistics.version()
+    );
+    let mut res_headers = HeaderMap::new();
+    res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(not_mod) =
+        check_etag_response(&req_headers, &mut res_headers, &etag, "no-cache", true)
+    {
+        return not_mod;
+    }
+
     let state_clone = state.clone();
     let result = tokio::task::spawn_blocking(move || {
         state_clone
@@ -51,7 +150,7 @@ pub async fn get_library_decks(State(state): State<Arc<AppState>>) -> Response {
 
     match result {
         Ok(index) => match serde_json::to_vec(&index) {
-            Ok(bytes) => json_response(bytes),
+            Ok(bytes) => (StatusCode::OK, res_headers, bytes).into_response(),
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
         },
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
@@ -62,6 +161,7 @@ pub async fn get_library_decks(State(state): State<Arc<AppState>>) -> Response {
 pub async fn get_library_deck(
     State(state): State<Arc<AppState>>,
     AxumPath((library, game, file, deck)): AxumPath<(String, String, String, String)>,
+    req_headers: HeaderMap,
 ) -> Response {
     let state_clone = state.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -73,7 +173,7 @@ pub async fn get_library_deck(
 
     match result {
         Ok(Some(value)) => match serde_json::to_vec(&value) {
-            Ok(bytes) => json_response(bytes),
+            Ok(bytes) => json_etag_response(&req_headers, bytes),
             Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
         },
         Ok(None) => StatusCode::NOT_FOUND.into_response(),
@@ -82,21 +182,43 @@ pub async fn get_library_deck(
 }
 
 /// `GET /api/emojiVariants`
-pub async fn get_emoji_variants(State(state): State<Arc<AppState>>) -> Response {
+pub async fn get_emoji_variants(
+    State(state): State<Arc<AppState>>,
+    req_headers: HeaderMap,
+) -> Response {
+    let mut res_headers = HeaderMap::new();
+    res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(not_mod) = check_etag_response(
+        &req_headers,
+        &mut res_headers,
+        &state.emoji_variants_etag,
+        "no-cache",
+        true,
+    ) {
+        return not_mod;
+    }
     match serde_json::to_vec(&state.emoji_variants) {
-        Ok(bytes) => json_response(bytes),
+        Ok(bytes) => (StatusCode::OK, res_headers, bytes).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
     }
 }
 
 /// `GET /api/widgets`
-pub async fn get_widgets(State(state): State<Arc<AppState>>) -> Response {
+pub async fn get_widgets(State(state): State<Arc<AppState>>, req_headers: HeaderMap) -> Response {
+    let etag = state.custom_widgets_etag.read().clone();
+    let mut res_headers = HeaderMap::new();
+    res_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(not_mod) =
+        check_etag_response(&req_headers, &mut res_headers, &etag, "no-cache", true)
+    {
+        return not_mod;
+    }
     let bytes = {
         let guard = state.custom_widgets.read();
         serde_json::to_vec(&*guard)
     };
     match bytes {
-        Ok(b) => json_response(b),
+        Ok(b) => (StatusCode::OK, res_headers, b).into_response(),
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
     }
 }
@@ -118,7 +240,7 @@ pub async fn put_widgets(
 
     let data: Value =
         serde_json::from_slice(&body).map_err(|_| AppError::user(400, "Invalid JSON"))?;
-    let serialized = {
+    let (serialized, new_etag) = {
         let mut guard = state.custom_widgets.write();
         if let Some(obj) = data.as_object() {
             let widgets = obj
@@ -133,10 +255,13 @@ pub async fn put_widgets(
                 .unwrap_or_else(|| Value::Array(Vec::new()));
             *guard = json!({ "widgets": widgets, "groups": groups });
         }
-        serde_json::to_vec_pretty(&*guard)?
+        let compact = serde_json::to_vec(&*guard)?;
+        let etag = weak_etag(&compact);
+        (serde_json::to_vec_pretty(&*guard)?, etag)
     };
     let path = state.config.root().join("assets/widgets.json");
     write_file_atomic(&path, &serialized)?;
+    *state.custom_widgets_etag.write() = new_etag;
     Ok((StatusCode::OK, "OK").into_response())
 }
 
@@ -439,5 +564,15 @@ pub async fn get_share_details(
 fn json_response(bytes: Vec<u8>) -> Response {
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    (StatusCode::OK, headers, bytes).into_response()
+}
+
+fn json_etag_response(req_headers: &HeaderMap, bytes: Vec<u8>) -> Response {
+    let etag = weak_etag(&bytes);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Some(not_mod) = check_etag_response(req_headers, &mut headers, &etag, "no-cache", true) {
+        return not_mod;
+    }
     (StatusCode::OK, headers, bytes).into_response()
 }

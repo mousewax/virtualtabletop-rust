@@ -1353,9 +1353,21 @@ async function shareLink(state) {
 onLoad(function() {
   setSidebar();
 
+  let lastRawMetaArgs = null;
+  function applyMetaArgs(args) {
+    const merged = mergeMetaArgs(args);
+    currentMetaData = merged;
+    fillStatesList(merged.meta.states, merged.meta.starred, merged.meta.activeState, merged.meta.returnServer, merged.activePlayers);
+  }
+  onMessage('plStats', handlePlStatsMessage);
   onMessage('meta', args=>{
-    currentMetaData = args;
-    fillStatesList(args.meta.states, args.meta.starred, args.meta.activeState, args.meta.returnServer, args.activePlayers);
+    lastRawMetaArgs = args;
+    syncPublicLibraryFromMeta(args);
+    applyMetaArgs(args);
+  });
+  onPublicLibraryUpdated(()=>{
+    if(lastRawMetaArgs)
+      applyMetaArgs(lastRawMetaArgs);
   });
 
   on('#filterOverflow > div', 'click', e=>e.stopPropagation());

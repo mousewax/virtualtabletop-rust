@@ -31,7 +31,9 @@ pub struct AppState {
     pub feedback_cooldowns: DashMap<String, Instant>,
     pub shutdown_notify: Arc<Notify>,
     pub custom_widgets: RwLock<Value>,
+    pub custom_widgets_etag: RwLock<String>,
     pub emoji_variants: Vec<String>,
+    pub emoji_variants_etag: String,
     pub crawlers: CrawlerMatcher,
     pub server_start: u64,
     next_session_id: AtomicU64,
@@ -55,8 +57,12 @@ impl AppState {
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_else(|| json!({ "widgets": [], "groups": [] }));
+        let custom_widgets_etag =
+            crate::http::weak_etag(&serde_json::to_vec(&custom_widgets).unwrap_or_default());
 
         let emoji_variants = read_emoji_variants(&config.root().join("assets/noto-emoji"));
+        let emoji_variants_etag =
+            crate::http::weak_etag(&serde_json::to_vec(&emoji_variants).unwrap_or_default());
         let crawlers = CrawlerMatcher::load(config.root());
         let server_start = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -74,7 +80,9 @@ impl AppState {
             feedback_cooldowns: DashMap::new(),
             shutdown_notify: Arc::new(Notify::new()),
             custom_widgets: RwLock::new(custom_widgets),
+            custom_widgets_etag: RwLock::new(custom_widgets_etag),
             emoji_variants,
+            emoji_variants_etag,
             crawlers,
             server_start,
             next_session_id: AtomicU64::new(1),

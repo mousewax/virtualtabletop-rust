@@ -96,10 +96,11 @@ function undoProtocolChanged() {
 }
 
 function metaReceived(data) {
+  const merged = mergeMetaArgs(data);
   for(const module of sidebarModules)
-    module.onMetaReceived(data);
+    module.onMetaReceived(merged);
   for(const button of toolbarButtons)
-    button.onMetaReceived(data);
+    button.onMetaReceived(merged);
 }
 
 export function openEditor() {

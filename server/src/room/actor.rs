@@ -8,7 +8,10 @@ use tokio::sync::{mpsc, oneshot};
 use crate::app::AppState;
 use crate::error::AppError;
 use crate::logging;
-use crate::room::state::{ActiveRoomSummary, DownloadPayload, OutboundMessage, RoomState};
+use crate::room::state::{
+    ActiveRoomSummary, ClientCapabilities, DownloadPayload, OutboundMessage, ResumeRequest,
+    RoomState,
+};
 use crate::room::RoomRegistry;
 
 const IDLE_UNLOAD_TIMEOUT: Duration = Duration::from_secs(5);
@@ -18,6 +21,8 @@ pub enum RoomCommand {
     AddPlayer {
         session_id: u64,
         name: String,
+        caps: ClientCapabilities,
+        resume: Option<ResumeRequest>,
         tx: mpsc::Sender<OutboundMessage>,
     },
     RemovePlayer {
@@ -121,9 +126,9 @@ pub async fn run_room_actor(
                 };
 
                 match cmd {
-                    RoomCommand::AddPlayer { session_id, name, tx } => {
+                    RoomCommand::AddPlayer { session_id, name, caps, resume, tx } => {
                         idle_timer_active = false;
-                        room.add_player(session_id, name, tx);
+                        room.add_player(session_id, name, caps, resume, tx);
                     }
                     RoomCommand::RemovePlayer { session_id } => {
                         let empty = room.remove_player(session_id);

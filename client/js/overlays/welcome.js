@@ -114,9 +114,18 @@ async function addSharedGame(shareID) {
   // wait for the state to be added to the library if it's not already there
   if(!$(`#statesList [data-id="${stateID}"]`)) {
     await new Promise(function(resolve, reject) {
-      onMessage('meta', args=>{
-        if(args.meta.states[stateID])
+      let resolved = false;
+      const check = states => {
+        if(!resolved && states && states[stateID]) {
+          resolved = true;
           resolve();
+        }
+      };
+      onMessage('meta', args=>{
+        check(getMergedStates(args.meta.states));
+      });
+      onPublicLibraryUpdated(()=>{
+        check(getMergedStates({}));
       });
     });
   }

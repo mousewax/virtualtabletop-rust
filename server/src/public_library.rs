@@ -1,12 +1,18 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
+use bytes::Bytes;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use parking_lot::RwLock;
 use regex::Regex;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 use crate::logging;
@@ -119,11 +125,60 @@ struct DeckCache {
     sources: HashMap<String, PathBuf>,
 }
 
+/// Pre-serialized, content-hashed static Public Library catalog (without volatile stats).
+pub struct StaticCatalog {
+    pub pl_hash: String,
+    pub games: Map<String, Value>,
+    pub json: Bytes,
+    pub json_gz: Bytes,
+    pub json_br: Bytes,
+}
+
+fn build_static_catalog(config: &Config) -> Arc<StaticCatalog> {
+    let mut games = scan_public_library(config);
+    // Sort keys deterministically so identical libraries always produce the same plHash.
+    let mut keys: Vec<String> = games.keys().cloned().collect();
+    keys.sort();
+    let mut sorted = Map::with_capacity(keys.len());
+    for key in keys {
+        if let Some(val) = games.shift_remove(&key) {
+            sorted.insert(key, val);
+        }
+    }
+
+    let hash_bytes = serde_json::to_vec(&sorted).unwrap_or_default();
+    let pl_hash = hex::encode(Sha256::digest(&hash_bytes))[..16].to_string();
+    let envelope = json!({
+        "plHash": pl_hash,
+        "games": sorted,
+    });
+    let plain_vec = serde_json::to_vec(&envelope).unwrap_or_else(|_| b"{}".to_vec());
+
+    let mut gz_encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let _ = gz_encoder.write_all(&plain_vec);
+    let gz_vec = gz_encoder.finish().unwrap_or_default();
+
+    let mut br_vec = Vec::new();
+    {
+        let mut br_encoder = brotli::CompressorWriter::new(&mut br_vec, 4096, 6, 22);
+        let _ = br_encoder.write_all(&plain_vec);
+    }
+
+    Arc::new(StaticCatalog {
+        pl_hash,
+        games: sorted,
+        json: Bytes::from(plain_vec),
+        json_gz: Bytes::from(gz_vec),
+        json_br: Bytes::from(br_vec),
+    })
+}
+
 /// Shared cache for public library game discovery (`Room.publicLibrary`) and the
 /// lazy deck catalog (`server/librarydecks.mjs`).
 pub struct PublicLibrary {
-    games_cache: RwLock<Option<Map<String, Value>>>,
+    catalog_cache: RwLock<Option<Arc<StaticCatalog>>>,
     decks_cache: RwLock<Option<DeckCache>>,
+    decks_version: AtomicU64,
 }
 
 impl Default for PublicLibrary {
@@ -135,33 +190,54 @@ impl Default for PublicLibrary {
 impl PublicLibrary {
     pub fn new() -> Self {
         Self {
-            games_cache: RwLock::new(None),
+            catalog_cache: RwLock::new(None),
             decks_cache: RwLock::new(None),
+            decks_version: AtomicU64::new(1),
         }
     }
 
+    pub fn decks_cache_version(&self) -> u64 {
+        self.decks_version.load(Ordering::Acquire)
+    }
+
     pub fn invalidate(&self) {
-        *self.games_cache.write() = None;
+        *self.catalog_cache.write() = None;
         *self.decks_cache.write() = None;
+        self.decks_version.fetch_add(1, Ordering::Release);
     }
 
     pub fn invalidate_decks(&self) {
         *self.decks_cache.write() = None;
+        self.decks_version.fetch_add(1, Ordering::Release);
+    }
+
+    /// Return the cached static catalog without scanning disk if already populated.
+    pub fn try_get_static_catalog(&self) -> Option<Arc<StaticCatalog>> {
+        self.catalog_cache.read().clone()
+    }
+
+    /// Return the static, content-hashed Public Library catalog (scanning lazily on cache miss).
+    pub fn get_static_catalog(&self, config: &Config) -> Arc<StaticCatalog> {
+        {
+            let guard = self.catalog_cache.read();
+            if let Some(cached) = guard.as_ref() {
+                return cached.clone();
+            }
+        }
+        let mut write_guard = self.catalog_cache.write();
+        write_guard
+            .get_or_insert_with(|| build_static_catalog(config))
+            .clone()
+    }
+
+    /// Return the current content hash of the static Public Library catalog.
+    pub fn current_pl_hash(&self, config: &Config) -> String {
+        self.get_static_catalog(config).pl_hash.clone()
     }
 
     /// Return the public library games map enriched with live statistics.
     pub fn get_games(&self, config: &Config, stats: &Statistics) -> Map<String, Value> {
-        let mut games = {
-            let guard = self.games_cache.read();
-            if let Some(cached) = guard.as_ref() {
-                cached.clone()
-            } else {
-                drop(guard);
-                let mut write_guard = self.games_cache.write();
-                let built = write_guard.get_or_insert_with(|| scan_public_library(config));
-                built.clone()
-            }
-        };
+        let mut games = self.get_static_catalog(config).games.clone();
         stats.update_data_inside_states(&mut games);
         games
     }

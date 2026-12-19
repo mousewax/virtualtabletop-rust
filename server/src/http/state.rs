@@ -12,6 +12,7 @@ use tokio::sync::oneshot;
 
 use crate::app::AppState;
 use crate::error::AppError;
+use crate::http::{check_etag_response, weak_etag};
 use crate::room::actor::RoomCommand;
 
 const STATE_PUT_LIMIT: u64 = 10 * 1024 * 1024;
@@ -90,19 +91,26 @@ pub async fn dl_variant(
 pub async fn get_state_with_meta(
     State(state): State<Arc<AppState>>,
     AxumPath(room_id): AxumPath<String>,
+    req_headers: HeaderMap,
 ) -> Response {
-    handle_get_state(state, &room_id, true).await
+    handle_get_state(state, &room_id, true, &req_headers).await
 }
 
 /// `GET /state/{room}/false` — returns pretty-printed room state without `_meta`.
 pub async fn get_state_without_meta(
     State(state): State<Arc<AppState>>,
     AxumPath(room_id): AxumPath<String>,
+    req_headers: HeaderMap,
 ) -> Response {
-    handle_get_state(state, &room_id, false).await
+    handle_get_state(state, &room_id, false, &req_headers).await
 }
 
-async fn handle_get_state(state: Arc<AppState>, room_id: &str, include_meta: bool) -> Response {
+async fn handle_get_state(
+    state: Arc<AppState>,
+    room_id: &str,
+    include_meta: bool,
+    req_headers: &HeaderMap,
+) -> Response {
     let Some(handle) = state.rooms.ensure_room(room_id, state.clone()).await else {
         return (StatusCode::NOT_FOUND, "Invalid room.").into_response();
     };
@@ -129,7 +137,15 @@ async fn handle_get_state(state: Arc<AppState>, room_id: &str, include_meta: boo
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
     match serde_json::to_vec_pretty(&value) {
-        Ok(bytes) => (StatusCode::OK, headers, bytes).into_response(),
+        Ok(bytes) => {
+            let etag = weak_etag(&bytes);
+            if let Some(not_mod) =
+                check_etag_response(req_headers, &mut headers, &etag, "no-cache", true)
+            {
+                return not_mod;
+            }
+            (StatusCode::OK, headers, bytes).into_response()
+        }
         Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "Internal Server Error").into_response(),
     }
 }

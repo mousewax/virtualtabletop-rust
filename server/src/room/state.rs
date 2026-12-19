@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -40,18 +40,27 @@ static OLD_PL_LINK_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static NEXT_WRITE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Envelope sent to a single client WebSocket writer task.
-#[derive(Debug, Clone, Serialize)]
+/// Pre-serialized JSON envelope sent to WebSocket writer tasks.
+/// Cloning shares the underlying refcounted UTF-8 buffer across all recipients.
+#[derive(Debug, Clone)]
 pub struct OutboundMessage {
-    pub func: String,
-    pub args: Value,
+    pub json: axum::extract::ws::Utf8Bytes,
 }
 
 impl OutboundMessage {
     pub fn new(func: impl Into<String>, args: Value) -> Self {
-        Self {
+        #[derive(Serialize)]
+        struct Envelope {
+            func: String,
+            args: Value,
+        }
+        let encoded = serde_json::to_string(&Envelope {
             func: func.into(),
             args,
+        })
+        .unwrap_or_else(|_| "{\"func\":\"internal_error\",\"args\":\"unknown\"}".to_string());
+        Self {
+            json: encoded.into(),
         }
     }
 }
@@ -73,10 +82,98 @@ pub struct DownloadPayload {
     pub content: Vec<u8>,
 }
 
+/// Maximum JS safe integer (`2^53 - 1`) so `stateEpoch` round-trips losslessly through JSON/JS.
+const MAX_SAFE_STATE_EPOCH: u64 = (1u64 << 53) - 1;
+const DELTA_HISTORY_MAX_COUNT: usize = 256;
+const DELTA_HISTORY_MAX_BYTES: usize = 1024 * 1024;
+
+struct BufferedDelta {
+    id: u64,
+    value: Value,
+    byte_len: usize,
+}
+
+fn generate_state_epoch(avoid: u64) -> u64 {
+    let mut rng = rand::thread_rng();
+    loop {
+        let candidate = rng.gen_range(1..=MAX_SAFE_STATE_EPOCH);
+        if candidate != avoid {
+            return candidate;
+        }
+    }
+}
+
+/// Optional resume cursor sent by a `stateResume`-capable client on `room` join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResumeRequest {
+    pub state_epoch: u64,
+    pub delta_id: u64,
+}
+
+impl ResumeRequest {
+    pub fn from_join_args(args: &Value) -> Option<Self> {
+        let obj = args.get("resume")?.as_object()?;
+        let state_epoch = obj.get("stateEpoch")?.as_u64()?;
+        let delta_id = obj.get("deltaID")?.as_u64()?;
+        if state_epoch == 0 {
+            return None;
+        }
+        Some(Self {
+            state_epoch,
+            delta_id,
+        })
+    }
+}
+
+/// Opt-in protocol capabilities advertised by a client on the `room` join message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientCapabilities {
+    pub pl_split: u8,
+    pub state_resume: u8,
+}
+
+impl ClientCapabilities {
+    pub fn from_join_args(args: &Value) -> Self {
+        let Some(caps) = args.get("capabilities").and_then(Value::as_object) else {
+            return Self::default();
+        };
+        let pl_split = caps
+            .get("plSplit")
+            .and_then(Value::as_u64)
+            .map(|v| v.min(u8::MAX as u64) as u8)
+            .unwrap_or(0);
+        let state_resume = caps
+            .get("stateResume")
+            .and_then(Value::as_u64)
+            .map(|v| v.min(u8::MAX as u64) as u8)
+            .unwrap_or(0);
+        Self {
+            pl_split,
+            state_resume,
+        }
+    }
+
+    pub fn has_any(self) -> bool {
+        self.pl_split >= 1 || self.state_resume >= 1
+    }
+
+    pub fn to_server_caps_json(self) -> Value {
+        let mut map = Map::new();
+        if self.pl_split >= 1 {
+            map.insert("plSplit".to_string(), Value::from(1));
+        }
+        if self.state_resume >= 1 {
+            map.insert("stateResume".to_string(), Value::from(1));
+        }
+        Value::Object(map)
+    }
+}
+
 /// Per-connection state tracked inside the room actor.
 pub struct PlayerSession {
     pub session_id: u64,
     pub name: String,
+    pub caps: ClientCapabilities,
     pub tx: mpsc::Sender<OutboundMessage>,
     pub latest_delta_id_by_other: u64,
     pub waiting_for_state_confirmation: bool,
@@ -93,6 +190,19 @@ impl PlayerSession {
         }
         // Bounded channel: drop slow consumers cleanly without blocking the room actor.
         let _ = self.tx.try_send(OutboundMessage::new(func, args));
+    }
+
+    pub fn send_encoded(&mut self, func: &str, args: Option<&Value>, encoded: OutboundMessage) {
+        if func == "delta" {
+            if let Some(a) = args {
+                self.possibly_conflicting_deltas.push(a.clone());
+                if let Some(id) = a.get("id").and_then(Value::as_u64) {
+                    self.latest_delta_id_by_other = id;
+                }
+            }
+        }
+        // Bounded channel: drop slow consumers cleanly without blocking the room actor.
+        let _ = self.tx.try_send(encoded);
     }
 
     fn send_error(&mut self, code: u16, message: &str) {
@@ -213,6 +323,9 @@ pub struct RoomState {
     pub state: Map<String, Value>,
     pub players: Vec<PlayerSession>,
     pub delta_id: u64,
+    pub state_epoch: u64,
+    delta_history: VecDeque<BufferedDelta>,
+    delta_history_bytes: usize,
     pub is_loading: bool,
     pub last_statistics_delta_id: u64,
     last_mouse_state: HashMap<u64, Value>,
@@ -231,6 +344,9 @@ impl RoomState {
             state: Map::new(),
             players: Vec::new(),
             delta_id: 0,
+            state_epoch: generate_state_epoch(0),
+            delta_history: VecDeque::new(),
+            delta_history_bytes: 0,
             is_loading: false,
             last_statistics_delta_id: 0,
             last_mouse_state: HashMap::new(),
@@ -330,9 +446,78 @@ impl RoomState {
         }
     }
 
+    /// Bump `state_epoch` and clear the delta ring buffer on any non-delta full state replacement.
+    pub fn bump_state_epoch(&mut self) {
+        self.state_epoch = generate_state_epoch(self.state_epoch);
+        self.delta_history.clear();
+        self.delta_history_bytes = 0;
+    }
+
+    fn push_delta_history(&mut self, id: u64, delta: &Value) {
+        let byte_len = serde_json::to_vec(delta)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if byte_len > DELTA_HISTORY_MAX_BYTES {
+            self.delta_history.clear();
+            self.delta_history_bytes = 0;
+            return;
+        }
+        self.delta_history.push_back(BufferedDelta {
+            id,
+            value: delta.clone(),
+            byte_len,
+        });
+        self.delta_history_bytes += byte_len;
+        while self.delta_history.len() > DELTA_HISTORY_MAX_COUNT
+            || self.delta_history_bytes > DELTA_HISTORY_MAX_BYTES
+        {
+            if let Some(evicted) = self.delta_history.pop_front() {
+                self.delta_history_bytes =
+                    self.delta_history_bytes.saturating_sub(evicted.byte_len);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_build_resume_deltas(&self, resume: ResumeRequest) -> Option<Vec<Value>> {
+        if resume.state_epoch == 0 || resume.state_epoch != self.state_epoch {
+            return None;
+        }
+        if resume.delta_id > self.delta_id {
+            return None;
+        }
+        if resume.delta_id == self.delta_id {
+            return Some(Vec::new());
+        }
+        let needed_first = resume.delta_id + 1;
+        let front = self.delta_history.front()?;
+        if front.id > needed_first {
+            return None;
+        }
+        let mut expected = needed_first;
+        let mut out = Vec::with_capacity((self.delta_id - resume.delta_id) as usize);
+        for entry in &self.delta_history {
+            if entry.id < needed_first {
+                continue;
+            }
+            if entry.id != expected {
+                return None;
+            }
+            out.push(entry.value.clone());
+            expected += 1;
+        }
+        if expected == self.delta_id + 1 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
     /// Initial load from disk (or creation of an empty room), matching `Room.load()`.
     pub fn load_from_disk(&mut self) {
         self.is_loading = true;
+        self.bump_state_epoch();
         let room_file = self.room_filename();
         let loaded = room_file.as_ref().and_then(|p| fs::read(p).ok());
 
@@ -367,7 +552,7 @@ impl RoomState {
                 self.remove_states_without_variants(None);
 
                 self.normalize_room_game_settings(None);
-                self.broadcast("state", Value::Object(self.state.clone()), None);
+                self.broadcast_state(None);
             }
         }
         self.is_loading = false;
@@ -436,17 +621,28 @@ impl RoomState {
         self.send_meta_update();
     }
 
-    pub fn add_player(&mut self, session_id: u64, name: String, tx: mpsc::Sender<OutboundMessage>) {
+    pub fn add_player(
+        &mut self,
+        session_id: u64,
+        name: String,
+        caps: ClientCapabilities,
+        resume: Option<ResumeRequest>,
+        tx: mpsc::Sender<OutboundMessage>,
+    ) {
         logging::log(&format!("adding player {name} to room {}", self.id));
         let mut player = PlayerSession {
             session_id,
             name: name.clone(),
+            caps,
             tx,
             latest_delta_id_by_other: self.delta_id,
             waiting_for_state_confirmation: false,
             possibly_conflicting_deltas: Vec::new(),
         };
         player.send("sessionID", Value::from(session_id));
+        if caps.has_any() {
+            player.send("serverCaps", caps.to_server_caps_json());
+        }
         self.players.push(player);
 
         let needs_color = !self
@@ -477,7 +673,11 @@ impl RoomState {
                 p.send("redirect", Value::String(url));
             }
         } else {
-            let full_state = Value::Object(self.state.clone());
+            let resume_deltas = if caps.state_resume >= 1 {
+                resume.and_then(|r| self.try_build_resume_deltas(r))
+            } else {
+                None
+            };
             let snapshots: Vec<Value> = self
                 .players
                 .iter()
@@ -495,10 +695,25 @@ impl RoomState {
                 })
                 .collect();
 
-            if let Some(p) = self.player_mut(session_id) {
-                p.send("state", full_state);
-                for snap in snapshots {
-                    p.send("mouse", snap);
+            if let Some(deltas) = resume_deltas {
+                let resume_payload = json!({
+                    "stateEpoch": self.state_epoch,
+                    "deltaID": self.delta_id,
+                    "deltas": deltas
+                });
+                if let Some(p) = self.player_mut(session_id) {
+                    p.send("resumeOk", resume_payload);
+                    for snap in snapshots {
+                        p.send("mouse", snap);
+                    }
+                }
+            } else {
+                let initial_state = self.state_payload_for_caps(caps);
+                if let Some(p) = self.player_mut(session_id) {
+                    p.send("state", initial_state);
+                    for snap in snapshots {
+                        p.send("mouse", snap);
+                    }
                 }
             }
         }
@@ -570,19 +785,29 @@ impl RoomState {
                 json!({ "func": func, "args": args, "exceptPlayer": except_name }),
             );
         }
+        let delta_args = (func == "delta").then_some(&args);
+        let encoded = OutboundMessage::new(func, args.clone());
         for player in &mut self.players {
             if Some(player.session_id) != except_session {
-                player.send(func, args.clone());
+                player.send_encoded(func, delta_args, encoded.clone());
             }
         }
     }
 
-    pub fn send_meta_update(&mut self) {
-        let meta = self
+    fn meta_without_pl(&self) -> Map<String, Value> {
+        let mut meta = self
             .state
             .get("_meta")
+            .and_then(Value::as_object)
             .cloned()
-            .unwrap_or_else(|| json!({}));
+            .unwrap_or_default();
+        if let Some(states) = meta.get_mut("states").and_then(Value::as_object_mut) {
+            states.retain(|k, _| !k.starts_with("PL:"));
+        }
+        meta
+    }
+
+    fn meta_payload_for(&self, split_pl: bool) -> Value {
         let active_players: Vec<Value> = self
             .players
             .iter()
@@ -593,15 +818,164 @@ impl RoomState {
             .iter()
             .map(|p| json!({ "sessionID": p.session_id, "player": p.name }))
             .collect();
-        self.broadcast(
-            "meta",
+        if split_pl {
+            let pl_hash = self.app.public_library.current_pl_hash(&self.app.config);
+            let pl_stats_version = self.app.statistics.version();
+            json!({
+                "meta": Value::Object(self.meta_without_pl()),
+                "activePlayers": active_players,
+                "sessions": sessions,
+                "plHash": pl_hash,
+                "plStatsVersion": pl_stats_version
+            })
+        } else {
+            let meta = self
+                .state
+                .get("_meta")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
             json!({
                 "meta": meta,
                 "activePlayers": active_players,
                 "sessions": sessions
-            }),
-            None,
-        );
+            })
+        }
+    }
+
+    fn state_payload_for_caps(&self, caps: ClientCapabilities) -> Value {
+        let split_pl = caps.pl_split >= 1;
+        let include_epoch = caps.state_resume >= 1;
+        if !split_pl && !include_epoch {
+            return Value::Object(self.state.clone());
+        }
+        let mut state_copy = self.state.clone();
+        let mut meta = if split_pl {
+            self.meta_without_pl()
+        } else {
+            self.state
+                .get("_meta")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default()
+        };
+        if split_pl {
+            meta.insert(
+                "plHash".to_string(),
+                Value::String(self.app.public_library.current_pl_hash(&self.app.config)),
+            );
+            meta.insert(
+                "plStatsVersion".to_string(),
+                Value::from(self.app.statistics.version()),
+            );
+        }
+        if include_epoch {
+            meta.insert("stateEpoch".to_string(), Value::from(self.state_epoch));
+            meta.insert("deltaID".to_string(), Value::from(self.delta_id));
+        }
+        state_copy.insert("_meta".to_string(), Value::Object(meta));
+        Value::Object(state_copy)
+    }
+
+    pub fn broadcast_state(&mut self, except_session: Option<u64>) {
+        if self.players.is_empty() {
+            return;
+        }
+        // Group recipients by the up-to-4 capability combinations so each variant is serialized once.
+        let mut variants: HashMap<(bool, bool), OutboundMessage> = HashMap::new();
+        let mut traced = false;
+
+        for player in &mut self.players {
+            if Some(player.session_id) == except_session {
+                continue;
+            }
+            let key = (player.caps.pl_split >= 1, player.caps.state_resume >= 1);
+            let encoded = match variants.entry(key) {
+                std::collections::hash_map::Entry::Occupied(occ) => occ.get().clone(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let payload = if key == (false, false) {
+                        Value::Object(self.state.clone())
+                    } else {
+                        let mut state_copy = self.state.clone();
+                        let mut meta = self
+                            .state
+                            .get("_meta")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        if key.0 {
+                            if let Some(states) =
+                                meta.get_mut("states").and_then(Value::as_object_mut)
+                            {
+                                states.retain(|k, _| !k.starts_with("PL:"));
+                            }
+                            meta.insert(
+                                "plHash".to_string(),
+                                Value::String(
+                                    self.app.public_library.current_pl_hash(&self.app.config),
+                                ),
+                            );
+                            meta.insert(
+                                "plStatsVersion".to_string(),
+                                Value::from(self.app.statistics.version()),
+                            );
+                        }
+                        if key.1 {
+                            meta.insert("stateEpoch".to_string(), Value::from(self.state_epoch));
+                            meta.insert("deltaID".to_string(), Value::from(self.delta_id));
+                        }
+                        state_copy.insert("_meta".to_string(), Value::Object(meta));
+                        Value::Object(state_copy)
+                    };
+                    traced = true;
+                    vac.insert(OutboundMessage::new("state", payload)).clone()
+                }
+            };
+            player.send_encoded("state", None, encoded);
+        }
+        if traced {
+            let snapshot = Value::Object(self.state.clone());
+            self.trace(
+                "broadcast",
+                json!({ "func": "state", "args": snapshot, "exceptPlayer": Value::Null }),
+            );
+        }
+    }
+
+    pub fn send_meta_update(&mut self) {
+        if self.players.is_empty() {
+            return;
+        }
+        let has_legacy = self.players.iter().any(|p| p.caps.pl_split == 0);
+        let has_split = self.players.iter().any(|p| p.caps.pl_split >= 1);
+
+        if has_legacy {
+            let legacy_args = self.meta_payload_for(false);
+            self.trace(
+                "broadcast",
+                json!({ "func": "meta", "args": legacy_args, "exceptPlayer": Value::Null }),
+            );
+            let encoded = OutboundMessage::new("meta", legacy_args);
+            for player in &mut self.players {
+                if player.caps.pl_split == 0 {
+                    player.send_encoded("meta", None, encoded.clone());
+                }
+            }
+        }
+        if has_split {
+            let split_args = self.meta_payload_for(true);
+            if !has_legacy {
+                self.trace(
+                    "broadcast",
+                    json!({ "func": "meta", "args": split_args, "exceptPlayer": Value::Null }),
+                );
+            }
+            let encoded = OutboundMessage::new("meta", split_args);
+            for player in &mut self.players {
+                if player.caps.pl_split >= 1 {
+                    player.send_encoded("meta", None, encoded.clone());
+                }
+            }
+        }
     }
 
     /// Handle an incoming WebSocket message from `session_id`.
@@ -1001,9 +1375,16 @@ impl RoomState {
         let d_id = self.delta_id;
         self.meta_mut()
             .insert("deltaID".to_string(), Value::from(d_id));
-        let full_state = Value::Object(self.state.clone());
+        self.bump_state_epoch();
+        let caps = self
+            .players
+            .iter()
+            .find(|p| p.session_id == session_id)
+            .map(|p| p.caps)
+            .unwrap_or_default();
+        let state_payload = self.state_payload_for_caps(caps);
         if let Some(p) = self.player_mut(session_id) {
-            p.send("state", full_state);
+            p.send("state", state_payload);
         }
     }
 
@@ -1050,10 +1431,11 @@ impl RoomState {
 
         if sender_session.is_some() && self.waiting_for_delta_from == sender_session {
             self.waiting_for_delta_from = None;
-            let full_state = Value::Object(self.state.clone());
-            self.broadcast("state", full_state, sender_session);
+            self.bump_state_epoch();
+            self.broadcast_state(sender_session);
             self.send_meta_update();
         } else {
+            self.push_delta_history(new_id, &delta);
             self.broadcast("delta", delta, sender_session);
         }
     }
@@ -1069,10 +1451,11 @@ impl RoomState {
         };
         self.last_mouse_state
             .insert(session_id, mouse_state.clone());
+        // Skip echoing back to the sending session; clients unconditionally discard their own mouse packets.
         self.broadcast(
             "mouse",
             json!({ "player": name, "mouseState": mouse_state }),
-            None,
+            Some(session_id),
         );
     }
 
@@ -1250,7 +1633,9 @@ impl RoomState {
         if !delta_s.is_empty() {
             self.delta_id += 1;
             let id = self.delta_id;
-            self.broadcast("delta", json!({ "id": id, "s": delta_s }), None);
+            let delta = json!({ "id": id, "s": delta_s });
+            self.push_delta_history(id, &delta);
+            self.broadcast("delta", delta, None);
         }
     }
 
@@ -1606,6 +1991,7 @@ impl RoomState {
         merged_meta.insert("gameSettings".to_string(), Value::Object(game_settings));
         new_state.insert("_meta".to_string(), Value::Object(merged_meta));
         self.state = new_state;
+        self.bump_state_epoch();
 
         if delay_for_game_start_routine {
             let has_start_routine = self
@@ -1615,17 +2001,22 @@ impl RoomState {
             if has_start_routine {
                 self.waiting_for_delta_from = sender_session;
                 if let Some(sid) = sender_session {
-                    let full = Value::Object(self.state.clone());
+                    let caps = self
+                        .players
+                        .iter()
+                        .find(|p| p.session_id == sid)
+                        .map(|p| p.caps)
+                        .unwrap_or_default();
+                    let state_payload = self.state_payload_for_caps(caps);
                     if let Some(p) = self.player_mut(sid) {
-                        p.send("state", full);
+                        p.send("state", state_payload);
                     }
                 }
                 return;
             }
         }
 
-        let full = Value::Object(self.state.clone());
-        self.broadcast("state", full, None);
+        self.broadcast_state(None);
         self.send_meta_update();
     }
 
@@ -1679,8 +2070,8 @@ impl RoomState {
         let changed = serde_json::to_string(&old_legacy).unwrap_or_default()
             != serde_json::to_string(&new_legacy).unwrap_or_default();
         if changed {
-            let full = Value::Object(self.state.clone());
-            self.broadcast("state", full, None);
+            self.bump_state_epoch();
+            self.broadcast_state(None);
         }
     }
 
@@ -1703,9 +2094,9 @@ impl RoomState {
                 lm_obj.insert(name.to_string(), Value::Bool(value == "true"));
             }
         }
+        self.bump_state_epoch();
         self.send_meta_update();
-        let full = Value::Object(self.state.clone());
-        self.broadcast("state", full, None);
+        self.broadcast_state(None);
     }
 
     pub fn toggle_state_star(&mut self, pl_name: &str) {
@@ -1720,7 +2111,8 @@ impl RoomState {
             }
         };
 
-        self.app.statistics.toggle_state_star(pl_name, now_starred);
+        let (stars, time_played, stats_version) =
+            self.app.statistics.toggle_state_star(pl_name, now_starred);
         if let Some(states) = self
             .meta_mut()
             .get_mut("states")
@@ -1729,12 +2121,24 @@ impl RoomState {
             for st in states.values_mut() {
                 if let Some(obj) = st.as_object_mut() {
                     if obj.get("publicLibrary").and_then(Value::as_str) == Some(pl_name) {
-                        let cur = obj.get("stars").and_then(Value::as_i64).unwrap_or(0);
-                        obj.insert(
-                            "stars".to_string(),
-                            Value::from(cur + if now_starred { 1 } else { -1 }),
-                        );
+                        obj.insert("stars".to_string(), Value::from(stars));
+                        obj.insert("timePlayed".to_string(), Value::from(time_played));
                     }
+                }
+            }
+        }
+        // Push lightweight plStats delta to plSplit clients before meta so they stay in sync without HTTP refetch.
+        if self.players.iter().any(|p| p.caps.pl_split >= 1) {
+            let delta = json!({
+                "statsVersion": stats_version,
+                "delta": {
+                    pl_name: [stars, time_played]
+                }
+            });
+            let encoded = OutboundMessage::new("plStats", delta);
+            for player in &mut self.players {
+                if player.caps.pl_split >= 1 {
+                    player.send_encoded("plStats", None, encoded.clone());
                 }
             }
         }
@@ -2335,8 +2739,6 @@ impl RoomState {
             }
         }
 
-        self.app.public_library.invalidate();
-        self.app.config.invalidate_public_library_assets();
         self.notify_public_library_updated(None, None);
         self.remove_state(&id);
         Ok((200, String::new()))
@@ -2487,6 +2889,12 @@ impl RoomState {
         }
         if let Some(gs) = old_meta.and_then(|m| m.get("gameSettings")) {
             new_meta.insert("gameSettings".to_string(), gs.clone());
+        }
+        // Preserve `_meta.info` for Public Library files (they are the authoritative metadata source).
+        if state_id.starts_with("PL:") {
+            if let Some(info) = old_meta.and_then(|m| m.get("info")) {
+                new_meta.insert("info".to_string(), info.clone());
+            }
         }
         copy.insert("_meta".to_string(), Value::Object(new_meta));
         if let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(copy)) {

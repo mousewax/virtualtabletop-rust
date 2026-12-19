@@ -6,14 +6,73 @@ let mouseTarget = null;
 let doubleClickTimeout = null;
 let scrollbarDrag = false;
 const mouseStatus = {};
+const MOUSE_SEND_INTERVAL_MS = 50;
 let pendingPointerPayload = null;
 let pointerRafId = 0;
+let lastMouseSendAt = 0;
+let lastSentMouseJson = null;
+let lastSentMouseState = null;
+let trailingMousePayload = null;
+let mouseFlushTimer = 0;
+
+function isDiscreteMouseTransition(payload) {
+  if(!lastSentMouseState)
+    return true;
+  return payload.hidden !== lastSentMouseState.hidden
+      || payload.pressed !== lastSentMouseState.pressed
+      || payload.target !== lastSentMouseState.target
+      || payload.activeOverlay !== lastSentMouseState.activeOverlay
+      || payload.editMode !== lastSentMouseState.editMode;
+}
+
+function sendMouseNow(payload) {
+  if(mouseFlushTimer) {
+    clearTimeout(mouseFlushTimer);
+    mouseFlushTimer = 0;
+  }
+  trailingMousePayload = null;
+  const serialized = JSON.stringify(payload);
+  if(serialized === lastSentMouseJson)
+    return;
+  lastSentMouseJson = serialized;
+  lastSentMouseState = payload;
+  lastMouseSendAt = performance.now();
+  toServer('mouse', payload);
+}
+
+function queueMouseSend(payload, forceImmediate) {
+  const serialized = JSON.stringify(payload);
+  if(serialized === lastSentMouseJson) {
+    trailingMousePayload = null;
+    if(mouseFlushTimer) {
+      clearTimeout(mouseFlushTimer);
+      mouseFlushTimer = 0;
+    }
+    return;
+  }
+
+  const now = performance.now();
+  const elapsed = now - lastMouseSendAt;
+  if(forceImmediate || isDiscreteMouseTransition(payload) || elapsed >= MOUSE_SEND_INTERVAL_MS) {
+    sendMouseNow(payload);
+    return;
+  }
+
+  trailingMousePayload = payload;
+  if(!mouseFlushTimer) {
+    mouseFlushTimer = setTimeout(() => {
+      mouseFlushTimer = 0;
+      if(trailingMousePayload)
+        sendMouseNow(trailingMousePayload);
+    }, MOUSE_SEND_INTERVAL_MS - elapsed);
+  }
+}
 
 function flushPointerUpdate() {
   pointerRafId = 0;
   if(!pendingPointerPayload)
     return;
-  const { clientX, clientY, x, y, pressed, target, ctx } = pendingPointerPayload;
+  const { clientX, clientY, x, y, pressed, target, ctx, forceImmediate } = pendingPointerPayload;
   pendingPointerPayload = null;
 
   clientPointer.style.transform = `translate(${clientX}px, ${clientY}px)`;
@@ -22,9 +81,9 @@ function flushPointerUpdate() {
     .filter(w => w != null && w.requiresHiddenCursor());
 
   if(hoveredWidgetsWithHiddenCursor.length) {
-    toServer('mouse', { hidden: true, ...ctx });
+    queueMouseSend({ hidden: true, ...ctx }, forceImmediate);
   } else {
-    toServer('mouse', { x, y, pressed, target, ...ctx });
+    queueMouseSend({ x, y, pressed, target, ...ctx }, forceImmediate);
   }
 }
 
@@ -303,6 +362,7 @@ async function handleInput(name, e, dragTarget) {
     }
   }
 
+  const isMoveEvent = name == 'mousemove' || name == 'touchmove';
   const ctx = { activeOverlay: getCurrentOverlayId(), editMode: getEditMode() };
   pendingPointerPayload = {
     clientX: coords.clientX,
@@ -311,9 +371,10 @@ async function handleInput(name, e, dragTarget) {
     y: Math.round(coords.y),
     pressed: (e.buttons & 1 == 1) || name == 'touchstart' || name == 'touchmove',
     target: mouseTarget ? unescapeID(mouseTarget.id.slice(2)) : null,
-    ctx
+    ctx,
+    forceImmediate: !isMoveEvent
   };
-  if(name == 'mousemove' || name == 'touchmove') {
+  if(isMoveEvent) {
     if(!pointerRafId)
       pointerRafId = requestAnimationFrame(flushPointerUpdate);
   } else {

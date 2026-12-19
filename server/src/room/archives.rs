@@ -808,6 +808,8 @@ impl RoomState {
         self.write_state_to_fs(state_id, variant_id, &new_state);
         if state_id.starts_with("PL:") {
             self.sync_pl_assets(state_id);
+            // Synchronously invalidates public_library + assets cache so send_meta_update below carries the new plHash.
+            self.notify_public_library_updated(None, None);
         }
         if set_active {
             self.meta_mut().insert(
