@@ -54,7 +54,7 @@
     "samsung >= 26"
   ],
   "dependencies": {
-    "bson": "^6.10.4",
+    "bson": "^7.4.0",
     "clean-css": "^5.3.3",
     "crc-32": "^1.2.2",
     "dompurify": "^3.3.0",
