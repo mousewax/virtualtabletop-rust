@@ -115,4 +115,34 @@ describe('A20 pure-JS drag hit-testing', () => {
     holder.applyDelta({ x: 500, y: 500 });
     expect(token._findDropTargetPureJS({ x: 150, y: 150 })).toBeNull();
   });
+
+  test('skips drop targets hidden via display: none or pointer-events: none in CSS', () => {
+    const displayNone = createWidget({ id: 'hDisplayNone', type: 'holder', x: 100, y: 100, width: 200, height: 200, dropTarget: {}, layer: 5, z: 10 });
+    displayNone.domElement.style.display = 'none';
+
+    const pointerNone = createWidget({ id: 'hPointerNone', type: 'holder', x: 100, y: 100, width: 200, height: 200, dropTarget: {}, layer: 4, z: 10 });
+    pointerNone.domElement.style.pointerEvents = 'none';
+
+    const visibilityHidden = createWidget({ id: 'hVisHidden', type: 'holder', x: 100, y: 100, width: 200, height: 200, dropTarget: {}, layer: 3, z: 10 });
+    visibilityHidden.domElement.style.visibility = 'hidden';
+
+    const visible = createWidget({ id: 'hVisible', type: 'holder', x: 100, y: 100, width: 200, height: 200, dropTarget: {}, layer: 0, z: 1 });
+    const token = createWidget({ id: 'tok', type: 'basic', x: 150, y: 150, width: 40, height: 40 });
+
+    token.dropTargets = [ visible, visibilityHidden, pointerNone, displayNone ];
+    token._buildDropTargetSnapshot();
+    expect(token._findDropTargetPureJS({ x: 170, y: 170 })).toBe(visible);
+  });
+
+  test('respects nested CSS stacking context when a low-z child sits inside a higher-z parent', () => {
+    const topLow = createWidget({ id: 'topLow', type: 'holder', x: 100, y: 100, width: 200, height: 200, dropTarget: {}, layer: 0, z: 10 });
+    const parentHigh = createWidget({ id: 'parentHigh', type: 'basic', x: 100, y: 100, width: 200, height: 200, layer: 0, z: 50 });
+    const nestedLow = createWidget({ id: 'nestedLow', type: 'holder', parent: 'parentHigh', x: 0, y: 0, width: 200, height: 200, dropTarget: {}, layer: 0, z: 1 });
+    const token = createWidget({ id: 'tok', type: 'basic', x: 150, y: 150, width: 40, height: 40 });
+
+    // Even though nestedLow has z=1 < topLow z=10, parentHigh (z=50) paints above topLow (z=10)
+    token.dropTargets = [ nestedLow, topLow ];
+    token._buildDropTargetSnapshot();
+    expect(token._findDropTargetPureJS({ x: 170, y: 170 })).toBe(nestedLow);
+  });
 });

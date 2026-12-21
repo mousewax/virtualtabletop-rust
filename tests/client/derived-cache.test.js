@@ -210,4 +210,68 @@ describe('A28 compute-on-set derived cache', () => {
     expect(mover.get('z')).toBe(5);
     expect(mover.get('hoverTarget')).toBeNull();
   });
+
+  test('set normalizes NaN and Infinity to null in delta/state to match JSON parity', async () => {
+    mockConnection();
+    addWidget({ id: 'num', type: 'basic', x: 50, y: 25 });
+    const w = widgets.get('num');
+    const seen = [];
+    const origApply = w.applyDelta.bind(w);
+    w.applyDelta = (delta) => {
+      seen.push({ ...delta });
+      return origApply(delta);
+    };
+
+    // Normalizing NaN/Infinity to null sends { x: null }, which applyDelta and the server treat as deletion
+    await w.set('x', NaN);
+    expect(seen.at(-1)).toEqual({ x: null });
+    expect(w.state.x).toBeUndefined();
+    expect(w.get('x')).toBe(0);
+
+    await w.set('x', 10);
+    expect(w.state.x).toBe(10);
+
+    await w.set('x', Infinity);
+    expect(seen.at(-1)).toEqual({ x: null });
+    expect(w.state.x).toBeUndefined();
+
+    await w.set('x', 20);
+    await w.set('x', -Infinity);
+    expect(seen.at(-1)).toEqual({ x: null });
+    expect(w.state.x).toBeUndefined();
+
+    // Property with no default resolves to null after normalization
+    await w.set('custom', 42);
+    await w.set('custom', NaN);
+    expect(seen.at(-1)).toEqual({ custom: null });
+    expect(w.get('custom')).toBeNull();
+  });
+
+  test('local source x/y mutation inside a batch eagerly updates inheritor and child _absoluteX/_absoluteY', async () => {
+    mockConnection();
+    addWidget({ id: 'src', type: 'basic', x: 10, y: 20, width: 100, height: 100 });
+    addWidget({ id: 'inh', type: 'basic', inheritFrom: { src: [ 'x', 'y' ] }, width: 100, height: 100 });
+    addWidget({ id: 'inhChild', type: 'basic', parent: 'inh', x: 15, y: 25, width: 20, height: 20 });
+
+    const src = widgets.get('src');
+    const inh = widgets.get('inh');
+    const inhChild = widgets.get('inhChild');
+    expect(inh.get('_absoluteX')).toBe(10);
+    expect(inh.get('_absoluteY')).toBe(20);
+    expect(inhChild.get('_absoluteX')).toBe(25);
+    expect(inhChild.get('_absoluteY')).toBe(45);
+
+    batchStart();
+    try {
+      await src.set('x', 200);
+      await src.set('y', 300);
+      // Same-batch reads before batchEnd() must not be stale
+      expect(inh.get('_absoluteX')).toBe(200);
+      expect(inh.get('_absoluteY')).toBe(300);
+      expect(inhChild.get('_absoluteX')).toBe(215);
+      expect(inhChild.get('_absoluteY')).toBe(325);
+    } finally {
+      batchEnd();
+    }
+  });
 });

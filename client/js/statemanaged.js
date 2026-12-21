@@ -4,9 +4,14 @@ import { tracingEnabled } from './tracing.js';
 
 const NUMERIC_PROPERTIES = new Set([ 'x', 'y', 'z', 'layer', 'width', 'height' ]);
 const NON_INHERITED_PROPERTIES = new Set([ 'id', 'type', 'deck', 'cardType', 'lineOriginalRotation' ]);
+export const GEOMETRY_PROPERTIES = new Set([ 'x', 'y', 'width', 'height', 'rotation', 'scale', 'parent', 'layer', 'type', 'css', 'ignoreZoom', 'classes', 'transparent' ]);
 
 function isPrimitive(value) {
   return value === null || typeof value !== 'object';
+}
+
+function normalizePrimitive(value) {
+  return typeof value === 'number' && !Number.isFinite(value) ? null : value;
 }
 
 function valuesEqual(a, b) {
@@ -302,9 +307,11 @@ export class StateManaged {
     if(tracingEnabled && property == 'activeFace')
       sendTraceEvent('set activeFace', { w: this.get('id'), property, value, stack: new Error().stack });
 
-    const rawValue = value;
     const objValue = !isPrimitive(value);
     const JSONvalue = objValue ? JSON.stringify(value) : null;
+    if(!objValue)
+      value = normalizePrimitive(value);
+    const rawValue = value;
 
     if(!this.state.inheritFrom) {
       const def = this.getDefaultValue(property);
@@ -367,9 +374,11 @@ export class StateManaged {
       if(tracingEnabled && property == 'activeFace')
         sendTraceEvent('set activeFace', { w: this.get('id'), property, value, stack: new Error().stack });
 
-      const rawValue = value;
       const objValue = !isPrimitive(value);
       const JSONvalue = objValue ? JSON.stringify(value) : null;
+      if(!objValue)
+        value = normalizePrimitive(value);
+      const rawValue = value;
 
       if(!this.state.inheritFrom) {
         const def = this.getDefaultValue(property);
@@ -438,23 +447,23 @@ export class StateManaged {
   _syncDerivedAfterStateMutation(changedKeys, hadDeletion) {
     if(changedKeys.includes('parent'))
       this.registerParent(this.get('parent'));
+    let inheritChangedKeys = [];
     if(changedKeys.includes('inheritFrom')) {
       this.inheritFromUnregister();
       this.inheritFromRegister();
-      this.recomputeInherited();
+      inheritChangedKeys = Object.keys(this.recomputeInherited());
     } else if(hadDeletion && this.state.inheritFrom !== undefined) {
-      this.recomputeInherited();
+      inheritChangedKeys = Object.keys(this.recomputeInherited());
     } else {
       for(const k of changedKeys)
         delete this._inherited[k];
     }
-    if(typeof this.propagateInheritance === 'function')
-      this.propagateInheritance(true);
     if(typeof this.updateGeometryCache === 'function') {
-      const geomProps = [ 'x', 'y', 'width', 'height', 'rotation', 'scale', 'parent', 'type', 'css', 'ignoreZoom', 'classes', 'transparent' ];
-      if(changedKeys.some(k => geomProps.includes(k)))
+      if(changedKeys.some(k => GEOMETRY_PROPERTIES.has(k)) || inheritChangedKeys.some(k => GEOMETRY_PROPERTIES.has(k)))
         this.updateGeometryCache(true);
     }
+    if(typeof this.propagateInheritance === 'function')
+      this.propagateInheritance(true);
   }
 
   async setPosition(x, y, z) {

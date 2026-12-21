@@ -1,6 +1,6 @@
 import { $, removeFromDOM, asArray, escapeID, mapAssetURLs, mod, timeToMS } from '../domhelpers.js';
 import { expressionCondition, expressionNames, expressionNumber } from '../expression.js';
-import { StateManaged } from '../statemanaged.js';
+import { StateManaged, GEOMETRY_PROPERTIES } from '../statemanaged.js';
 import { playerName, playerColor, activePlayers, activeColors, mouseCoords } from '../overlays/players.js';
 import { batchStart, batchEnd, widgetFilter, widgets, flushDelta, runInput } from '../serverstate.js';
 import { showOverlay, shuffleWidgets, sortWidgets, exceedsDropLimit, getScale, dropTargets } from '../main.js';
@@ -126,7 +126,6 @@ export function endFlipBatch() {
 
 // Pure-JS 2D affine matrix helpers ([a, b, c, d, e, f]) so world geometry
 // can be computed eagerly on `set` in both browsers and jsdom without DOM reads.
-const GEOMETRY_PROPERTIES = new Set([ 'x', 'y', 'width', 'height', 'rotation', 'scale', 'parent', 'type', 'css', 'ignoreZoom', 'classes', 'transparent' ]);
 
 function matMultiply(m1, m2) {
   return [
@@ -265,10 +264,85 @@ function widgetIsHiddenOrForeign(w) {
   return false;
 }
 
-function widgetStackingKey(w) {
-  const layer = +w.get('layer') || 0;
-  const z = w.calculateZ ? (+w.calculateZ() || 0) : (+w.get('z') || 0);
-  return [ layer, z ];
+function aabbApproxEqual(a, b, tol = 2) {
+  return Math.abs(a.minX - b.minX) <= tol &&
+         Math.abs(a.maxX - b.maxX) <= tol &&
+         Math.abs(a.minY - b.minY) <= tol &&
+         Math.abs(a.maxY - b.maxY) <= tol;
+}
+
+function isElementHiddenOrInert(el) {
+  if(!el || typeof window === 'undefined' || !window.getComputedStyle)
+    return false;
+  const selfStyle = window.getComputedStyle(el);
+  if(selfStyle.visibility === 'hidden' || selfStyle.pointerEvents === 'none')
+    return true;
+  let cur = el;
+  while(cur && cur.nodeType === 1) {
+    const style = cur === el ? selfStyle : window.getComputedStyle(cur);
+    if(style.display === 'none')
+      return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function buildStackingPath(widget, rootEl, domToWidget, fallbackIndex) {
+  const path = [];
+  const el = widget && widget.domElement;
+  if(el && (!rootEl || (el !== rootEl && rootEl.contains && rootEl.contains(el)))) {
+    let cur = el;
+    const seen = new Set();
+    while(cur && cur !== rootEl && cur.nodeType === 1 && !seen.has(cur)) {
+      seen.add(cur);
+      const w = domToWidget.get(cur) || null;
+      const layer = w ? (+w.get('layer') || 0) : 0;
+      let z = w ? (w.calculateZ ? (+w.calculateZ() || 0) : (+w.get('z') || 0)) : 0;
+      if(typeof window !== 'undefined' && window.getComputedStyle) {
+        const computedZ = window.getComputedStyle(cur).zIndex;
+        if(computedZ && computedZ !== 'auto') {
+          const parsed = parseInt(computedZ, 10);
+          if(Number.isFinite(parsed))
+            z = parsed;
+        }
+      }
+      const domOrder = cur.parentNode && cur.parentNode.children
+        ? Array.prototype.indexOf.call(cur.parentNode.children, cur)
+        : fallbackIndex;
+      path.push({ node: cur, layer, z, domOrder });
+      cur = cur.parentElement;
+    }
+    path.reverse();
+    return path;
+  }
+  let cur = widget;
+  const seen = new Set();
+  while(cur && !seen.has(cur.id)) {
+    seen.add(cur.id);
+    const layer = +cur.get('layer') || 0;
+    const z = cur.calculateZ ? (+cur.calculateZ() || 0) : (+cur.get('z') || 0);
+    path.push({ node: cur.domElement || cur, layer, z, domOrder: fallbackIndex });
+    const p = cur.get('parent');
+    cur = p && widgets.has(p) ? widgets.get(p) : null;
+  }
+  path.reverse();
+  return path;
+}
+
+function compareStackingPaths(pathA, pathB) {
+  const minLen = Math.min(pathA.length, pathB.length);
+  for(let i = 0; i < minLen; ++i) {
+    const a = pathA[i];
+    const b = pathB[i];
+    if(a.node === b.node)
+      continue;
+    if(b.z !== a.z)
+      return b.z - a.z;
+    if(b.layer !== a.layer)
+      return b.layer - a.layer;
+    return b.domOrder - a.domOrder;
+  }
+  return pathB.length - pathA.length;
 }
 
 export function assertAllDerivedCachesMatchLazy() {
@@ -587,6 +661,19 @@ export class Widget extends StateManaged {
       if(Object.keys(inheritDelta).length) {
         if(cacheOnly) {
           inheritor._pendingInheritDomDelta = Object.assign(inheritor._pendingInheritDomDelta || {}, inheritDelta);
+          if(inheritDelta.parent !== undefined)
+            inheritor.registerParent(inheritor.get('parent'));
+          let geomDirty = !inheritor._geomReady;
+          if(!geomDirty) {
+            for(const key in inheritDelta) {
+              if(GEOMETRY_PROPERTIES.has(key)) {
+                geomDirty = true;
+                break;
+              }
+            }
+          }
+          if(geomDirty)
+            inheritor.updateGeometryCache(true);
         } else {
           const merged = inheritor._pendingInheritDomDelta
             ? Object.assign(inheritor._pendingInheritDomDelta, inheritDelta)
@@ -771,6 +858,8 @@ export class Widget extends StateManaged {
       for(const child of this.childrenOwned())
         this.z = Math.max(this.z, child.z);
     if (this.z != pZ) {
+      if(dropTargets && dropTargets.has(this.id))
+        Widget.dropTargetGeomVersion++;
       if(this.get('parent') && widgets.has(this.get('parent')))
         widgets.get(this.get('parent')).applyChildZ(this, pZ);
     }
@@ -3349,33 +3438,94 @@ export class Widget extends StateManaged {
   _buildDropTargetSnapshot() {
     const entries = [];
     const list = this.dropTargets || [];
+    const topSurface = $('#topSurface');
+    const surfaceRect = topSurface && topSurface.getBoundingClientRect ? topSurface.getBoundingClientRect() : null;
+    const hasSurfaceLayout = !!(surfaceRect && surfaceRect.width > 0 && surfaceRect.height > 0);
+    const fallbackScale = (getScale() || 1) * (getZoomLevel() || 1);
+    const scaleX = (hasSurfaceLayout && topSurface.offsetWidth > 0) ? (surfaceRect.width / topSurface.offsetWidth) : fallbackScale;
+    const scaleY = (hasSurfaceLayout && topSurface.offsetHeight > 0) ? (surfaceRect.height / topSurface.offsetHeight) : fallbackScale;
+    const surfLeft = surfaceRect ? surfaceRect.left : 0;
+    const surfTop = surfaceRect ? surfaceRect.top : 0;
+    const domToWidget = new Map();
+    for(const w of widgets.values())
+      if(w.domElement)
+        domToWidget.set(w.domElement, w);
+
     for(let idx = 0; idx < list.length; ++idx) {
       const t = list[idx];
       // a line takes a drop close to its path, not anywhere in its bounding
       // box, so it is hit tested by lineStopDropTarget() instead
-      if(!t || t.get('type') === 'line')
+      if(!t || t.get('type') === 'line' || widgetIsHiddenOrForeign(t))
         continue;
+      const el = t.domElement;
+      if(isElementHiddenOrInert(el))
+        continue;
+      const rect = el && el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      const hasTargetRect = !!(rect && (rect.width > 0 || rect.height > 0 || rect.left !== 0 || rect.top !== 0 || rect.right !== 0 || rect.bottom !== 0));
+      if(hasSurfaceLayout || hasTargetRect) {
+        if(!rect || rect.width <= 0 || rect.height <= 0)
+          continue;
+      }
       if(!t._geomReady)
         t._recomputeOwnGeometry();
-      const width = +t.get('width') || 0;
-      const height = +t.get('height') || 0;
-      const wm = t._geom.worldMatrix;
-      const [ layer, z ] = widgetStackingKey(t);
+      let width = +t.get('width') || 0;
+      let height = +t.get('height') || 0;
+      let wm = t._geom.worldMatrix;
+      let aabb;
+      let centerPt;
+      if(rect && rect.width > 0 && rect.height > 0) {
+        const aabbFromDom = {
+          minX: (rect.left - surfLeft) / scaleX,
+          maxX: (rect.right - surfLeft) / scaleX,
+          minY: (rect.top - surfTop) / scaleY,
+          maxY: (rect.bottom - surfTop) / scaleY
+        };
+        const elW = el.offsetWidth || width;
+        const elH = el.offsetHeight || height;
+        let domMatrix = null;
+        if(topSurface && el.offsetParent && typeof DOMMatrix !== 'undefined') {
+          const rel = getElementTransformRelativeTo(el, topSurface);
+          if(rel) {
+            const candidate = [ rel.a, rel.b, rel.c, rel.d, rel.e, rel.f ];
+            if(aabbApproxEqual(buildWorldAABB(candidate, elW, elH), aabbFromDom))
+              domMatrix = candidate;
+          }
+        }
+        if(domMatrix) {
+          wm = domMatrix;
+          width = elW;
+          height = elH;
+          aabb = aabbFromDom;
+          centerPt = matTransformPoint(wm, width / 2, height / 2);
+        } else {
+          width = aabbFromDom.maxX - aabbFromDom.minX;
+          height = aabbFromDom.maxY - aabbFromDom.minY;
+          wm = [ 1, 0, 0, 1, aabbFromDom.minX, aabbFromDom.minY ];
+          aabb = aabbFromDom;
+          centerPt = { x: (aabb.minX + aabb.maxX) / 2, y: (aabb.minY + aabb.maxY) / 2 };
+        }
+      } else {
+        if(width <= 0 || height <= 0)
+          continue;
+        aabb = buildWorldAABB(wm, width, height);
+        centerPt = { x: t.get('_centerAbsoluteX'), y: t.get('_centerAbsoluteY') };
+      }
+      const wmScaleX = Math.hypot(wm[0], wm[1]);
+      const wmScaleY = Math.hypot(wm[2], wm[3]);
       entries.push({
         widget: t,
         width,
         height,
-        aabb: buildWorldAABB(wm, width, height),
+        aabb,
         invWorldMatrix: matInvert(wm),
-        center: { x: t.get('_centerAbsoluteX'), y: t.get('_centerAbsoluteY') },
-        minDim: Math.min(width, height) * t.get('_absoluteScale'),
-        layer,
-        z,
+        center: centerPt,
+        minDim: Math.min(width * wmScaleX, height * wmScaleY),
+        stackingPath: buildStackingPath(t, topSurface, domToWidget, idx),
         domIndex: idx
       });
     }
-    // Sort topmost first (layer desc, z desc, later order desc) to match elementsFromPoint z-order
-    entries.sort((a, b) => (b.layer - a.layer) || (b.z - a.z) || (b.domIndex - a.domIndex));
+    // Sort topmost first respecting nested CSS stacking contexts
+    entries.sort((a, b) => compareStackingPaths(a.stackingPath, b.stackingPath) || (b.domIndex - a.domIndex));
     this._dropTargetCache = entries;
     this._dropTargetCacheVersion = Widget.dropTargetGeomVersion;
   }
